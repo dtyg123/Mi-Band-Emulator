@@ -39,7 +39,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Install Linux dialog dependencies
+      - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -87,13 +87,20 @@ jobs:
           for file in README.md LICENSE THIRD_PARTY.md; do
             cp "$file" "$package/"
           done
-          tar -C "$package" -czf "package/mi-band-emulator-$PLATFORM.tar.gz" .
+          if [[ "$RUNNER_OS" != 'Windows' ]]; then
+            tar -C "$package" -czf "package/mi-band-emulator-$PLATFORM.tar.gz" .
+          fi
+
+      - name: Create Windows ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path 'package/${{ matrix.platform }}/*' -DestinationPath 'package/mi-band-emulator-${{ matrix.platform }}.zip'
 
       - name: Upload desktop artifact
         uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.platform }}
-          path: package/mi-band-emulator-${{ matrix.platform }}.tar.gz
+          path: package/mi-band-emulator-${{ matrix.platform }}.*
           if-no-files-found: error
 
   android:
@@ -115,10 +122,10 @@ jobs:
           accept-android-sdk-licenses: true
           packages: platform-tools
 
-      - name: Install Android SDK and NDK
+      - name: Install Android NDK
         shell: bash
         run: |
-          sdkmanager "platform-tools" "platforms;android-37" "build-tools;36.0.0" "ndk;28.2.13676358"
+          sdkmanager "ndk;28.2.13676358"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
       - name: Install Rust
@@ -132,6 +139,7 @@ jobs:
         run: bash rust/build-android.sh
 
       - name: Prepare optional private Android runtime
+        if: github.event_name != 'pull_request'
         id: runtime
         shell: bash
         env:
@@ -144,11 +152,16 @@ jobs:
             echo 'Android APK skipped: licensed guest and Unicorn URLs were not configured.'
             exit 0
           fi
-          mkdir -p guest rust/vendor/arm64-v8a "$RUNNER_TEMP/n67-runtime"
+          mkdir -p rust/vendor/arm64-v8a "$RUNNER_TEMP/n67-runtime"
           curl --fail --location --silent --show-error "$N67_ANDROID_GUEST_URL" -o "$RUNNER_TEMP/n67-runtime/guest.tar.gz"
-          tar -xzf "$RUNNER_TEMP/n67-runtime/guest.tar.gz" -C .
+          tar -xzf "$RUNNER_TEMP/n67-runtime/guest.tar.gz" -C "$RUNNER_TEMP/n67-runtime" -- guest
+          mv "$RUNNER_TEMP/n67-runtime/guest" guest
           curl --fail --location --silent --show-error "$N67_ANDROID_UNICORN_URL" -o rust/vendor/arm64-v8a/libunicorn.so
           echo 'ready=true' >> "$GITHUB_OUTPUT"
+
+      - name: Install Android SDK for APK
+        if: steps.runtime.outputs.ready == 'true'
+        run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
 
       - name: Set up Gradle
         if: steps.runtime.outputs.ready == 'true'
@@ -159,16 +172,20 @@ jobs:
       - name: Build Android APK
         if: steps.runtime.outputs.ready == 'true'
         shell: bash
-        run: bash rust/build-apk.sh --skip-rust --release
+        run: |
+          bash rust/build-apk.sh --skip-rust --release
+          test -s rust/android/app/build/outputs/apk/release/app-release-unsigned.apk
 
       - name: Package Android artifact
         shell: bash
+        env:
+          PUBLISH_APK: ${{ steps.runtime.outputs.ready == 'true' && vars.N67_PUBLISH_APK == 'true' }}
         run: |
           set -euo pipefail
           mkdir -p package/android-arm64
           cp rust/target/aarch64-linux-android/release/libn67_android.so package/android-arm64/
           cp README.md LICENSE THIRD_PARTY.md package/android-arm64/
-          if [[ -f rust/android/app/build/outputs/apk/release/app-release-unsigned.apk ]]; then
+          if [[ "$PUBLISH_APK" == 'true' ]]; then
             cp rust/android/app/build/outputs/apk/release/app-release-unsigned.apk package/android-arm64/
           fi
           tar -C package/android-arm64 -czf package/mi-band-emulator-android-arm64.tar.gz .
@@ -200,5 +217,7 @@ jobs:
           generate_release_notes: true
           body: |
             本版本由 GitHub Actions 构建，包含 Windows x64、Linux x64、macOS ARM64 桌面归档和 Android ARM64 原生库。
-            Android APK 只有在配置有权使用的固件和 Unicorn 下载地址后才会生成；仓库不分发这些运行资源。
-          files: release-assets/*.tar.gz
+            Android 归档仅在维护者确认运行资源可再分发并启用 APK 上传后才包含未签名 APK。
+          files: |
+            release-assets/*.zip
+            release-assets/*.tar.gz

@@ -55,7 +55,7 @@ Android 构建结束后应以脚本输出的实际 APK 路径为准。Release �
 - `N67_ANDROID_GUEST_URL`：受限 `guest` 资源压缩包地址；
 - `N67_ANDROID_UNICORN_URL`：Android ARM64 `libunicorn.so` 地址。
 
-缺少这两个 Secrets 时，云端仍会完成 Android Rust 原生库构建，并明确跳过需要私有运行资源的 APK。不得把这些地址、访问令牌或资源文件写入仓库。
+Pull Request 或缺少任一 Secret 时，云端只构建 Android Rust 原生库，跳过 APK。不得把资源地址、访问令牌或资源文件写入仓库。APK 会包含固件和 Unicorn；默认只验证打包，只有维护者确认再分发许可并设置仓库变量 `N67_PUBLISH_APK=true` 后才上传 APK。
 
 ## 4. 代码和资源要求
 
@@ -87,7 +87,7 @@ Pull Request 标题应准确概括变更。正文建议包含：
 - 资源、权限或兼容性影响；
 - 已知问题和后续工作。
 
-CI 必须通过后才能合并。Windows、Linux、macOS 和 Android 原生库构建由 `.github/workflows/release.yml` 并行执行；配置 Android 私有资源 Secrets 后，workflow 也会构建 APK。推送 `v*` 标签时，CI 会在各 job 成功后创建 GitHub Release 并上传构建产物。
+CI 必须通过后才能合并。`.github/workflows/release.yml` 在 Pull Request、推送到 `main` 和手动运行时并行构建 Windows、Linux、macOS 和 Android 原生库。推送 `v*` 标签时，CI 会在各平台构建成功后创建 GitHub Release 并上传构建产物。
 
 ## 7. Issue 和安全问题
 

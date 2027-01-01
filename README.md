@@ -100,7 +100,7 @@ $env:N67_SAVE_DIR = Join-Path $HOME 'MiBandSaves'
 
 ## 构建 Android 版
 
-准备 JDK 17、Gradle 9.5.1（`gradle.bat` 在 `PATH` 中）、Android SDK 37、Build Tools 36.0.0 和 NDK 28.2。设置 `JAVA_HOME`、`ANDROID_HOME` 和 `ANDROID_NDK_HOME`。APK 面向 ARM64，最低 Android API 24。
+准备 JDK 17、Gradle 9.5.1（在 `PATH` 中）、Android SDK 37（`platforms;android-37.0`）、Build Tools 36.0.0 和 NDK 28.2.13676358。设置 `JAVA_HOME`、`ANDROID_HOME` 和 `ANDROID_NDK_HOME`。APK 面向 ARM64，最低 Android API 24。
 
 1. 先按上文解包 `guest\`。请使用干净的资源目录，打包时会包含此目录的全部内容。
 2. 自行准备 Android ARM64 的 `libunicorn.so`，放在 `rust\vendor\arm64-v8a\`。
@@ -139,14 +139,16 @@ pwsh -File .\rust\p67-smoke.ps1 -Bin .\p67\vela_ap.bin -Zip .\p67\update.zip
 
 ## GitHub Actions 发行版
 
-`.github/workflows/release.yml` 会在 Pull Request 和手动运行时构建并测试 Windows x64、Linux x64、macOS ARM64 桌面程序，同时构建 Android ARM64 的 JNI 动态库。推送 `v*` 标签后，工作流会将这些归档发布到 GitHub Release：
+`.github/workflows/release.yml` 会在 Pull Request、推送到 `main` 或手动运行时并行构建四个平台。Actions 产物包括 Windows x64 的 ZIP、Linux x64 和 macOS ARM64 的 tar.gz，以及包含 Android ARM64 JNI 动态库的 tar.gz。推送 `v*` 标签后，工作流会在所有平台构建成功后将归档发布到 GitHub Release：
 
 ```bash
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-仓库不含固件、系统资源和 Unicorn 动态库，因此公开工作流默认只发布 Android JNI 动态库。若仓库管理员配置 `N67_ANDROID_GUEST_URL` 和 `N67_ANDROID_UNICORN_URL` 两个 Actions Secrets，工作流会在受控环境下载有权使用的资源并额外构建未签名 APK；前者应指向包含顶层 `guest/` 目录的 `.tar.gz`，后者应直接返回 ARM64 `libunicorn.so`。签名材料仍由发布者自行管理。
+Android 默认只打包 JNI 动态库。Pull Request 不读取私有资源。其他构建可通过两个 Actions Secrets 启用未签名 APK 构建：`N67_ANDROID_GUEST_URL` 指向包含顶层 `guest/` 目录的 `.tar.gz`，`N67_ANDROID_UNICORN_URL` 直接返回 ARM64 `libunicorn.so`。
+
+APK 内含上述运行资源。仅在确认拥有[再分发权](THIRD_PARTY.md)后，才可将 Actions 仓库变量 `N67_PUBLISH_APK` 设为 `true`，将 APK 加入可下载的 Android 归档。签名材料由发布者自行管理。
 
 ## 许可
 
