@@ -380,7 +380,6 @@ def build_star_svg(
 def contributor_theme() -> tuple[dict[str, str], dict[str, str]]:
     light = {
         ".bg": "fill: transparent",
-        ".title": f"fill: #1f2328; font-family: {FONT}; font-size: 15px; font-weight: 600",
         ".count": f"fill: #656d76; font-family: {FONT}; font-size: 11px",
         ".login": f"fill: #1f2328; font-family: {FONT}; font-size: 12px; font-weight: 600",
         ".ring": "fill: none; stroke: #d0d7de; stroke-width: 1.5",
@@ -388,7 +387,6 @@ def contributor_theme() -> tuple[dict[str, str], dict[str, str]]:
         ".fallback-text": f"fill: #0969da; font-family: {FONT}; font-size: 22px; font-weight: 600",
     }
     dark = {
-        ".title": "fill: #e6edf3",
         ".count": "fill: #8b949e",
         ".login": "fill: #e6edf3",
         ".ring": "stroke: #30363d",
@@ -411,9 +409,9 @@ def build_contributors_svg(contributors: list[dict], avatars: dict[str, tuple[st
     tiles = len(entries) + (1 if overflow > 0 else 0)
     cols = max(1, min(tiles, 7))
     rows = max(1, math.ceil(tiles / cols))
-    w = PAD * 2 + cols * TILE_W + (cols - 1) * TILE_GAP
-    tiles_top = HEADER_H
-    h = tiles_top + rows * TILE_H + (rows - 1) * TILE_ROW_GAP + PAD
+    w = CHART_W
+    top_pad = 12
+    h = top_pad + rows * TILE_H + (rows - 1) * TILE_ROW_GAP + PAD
 
     total = len(contributors)
     parts: list[str] = []
@@ -422,18 +420,24 @@ def build_contributors_svg(contributors: list[dict], avatars: dict[str, tuple[st
         f'role="img" aria-labelledby="contrib-title contrib-desc">'
     )
     parts.append('  <title id="contrib-title">贡献者</title>')
-    parts.append(f'  <desc id="contrib-desc">仓库贡献者头像与提交次数，共 {total} 人。</desc>')
+    parts.append(f'  <desc id="contrib-desc">仓库贡献者头像与提交次数，共 {total} 人，按提交次数排列。</desc>')
     light, dark = contributor_theme()
     parts.append(style_block(light, dark))
     parts.append(f'  <rect class="bg" width="{w}" height="{h}"/>')
-    parts.append(f'  <text class="t title" x="{PAD}" y="24">贡献者</text>')
-    parts.append(f'  <text class="t count" x="{w - PAD}" y="24" text-anchor="end">{total} 人</text>')
+
+    def tile_origin(index: int) -> tuple[float, float]:
+        row, col = divmod(index, cols)
+        row_start = row * cols
+        row_count = min(cols, tiles - row_start)
+        row_width = row_count * TILE_W + (row_count - 1) * TILE_GAP
+        row_left = (w - row_width) / 2
+        tx = row_left + col * (TILE_W + TILE_GAP)
+        ty = top_pad + row * (TILE_H + TILE_ROW_GAP)
+        return tx, ty
 
     defs: list[str] = []
     for index, item in enumerate(entries):
-        col, row = index % cols, index // cols
-        tx = PAD + col * (TILE_W + TILE_GAP)
-        ty = tiles_top + row * (TILE_H + TILE_ROW_GAP)
+        tx, ty = tile_origin(index)
         cx = tx + TILE_W / 2
         cy = ty + 34
         login = str(item.get("login", "anonymous"))
@@ -464,10 +468,7 @@ def build_contributors_svg(contributors: list[dict], avatars: dict[str, tuple[st
         )
 
     if overflow > 0:
-        index = len(entries)
-        col, row = index % cols, index // cols
-        tx = PAD + col * (TILE_W + TILE_GAP)
-        ty = tiles_top + row * (TILE_H + TILE_ROW_GAP)
+        tx, ty = tile_origin(len(entries))
         cx = tx + TILE_W / 2
         cy = ty + 34
         parts.append(f'  <circle class="fallback" cx="{cx:.1f}" cy="{cy:.1f}" r="28"/>')
