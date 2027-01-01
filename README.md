@@ -161,13 +161,17 @@ git push origin v0.1.0
 
 普通 CI 的 APK 使用每次构建独立生成的临时签名。不同签名的版本无法覆盖安装；卸载会删除应用数据，请提前备份。正式标签产物中的 `-unsigned.apk` 需要维护者签名后才能安装。
 
-## 项目数据
-
-下面两张图由 [`.github/workflows/readme-stats.yml`](.github/workflows/readme-stats.yml) 每小时自动重新生成，有变化时自动提交，数据取自 GitHub API；也可以手动运行该工作流立即刷新。
+## 贡献者
 
 [![贡献者](assets/contributors.svg)](https://github.com/dtyg123/Mi-Band-Emulator/graphs/contributors)
 
-[![Star 历史](assets/star-history.svg)](https://github.com/dtyg123/Mi-Band-Emulator/stargazers)
+本图由 [`.github/workflows/readme-stats.yml`](.github/workflows/readme-stats.yml) 每小时自动重新生成，有变化时自动提交，数据取自 GitHub API；也可以手动运行该工作流立即刷新。
+
+## Star 星图
+
+[![Star 星图](assets/star-history.svg)](https://github.com/dtyg123/Mi-Band-Emulator/stargazers)
+
+自建仓日起的累计 Star 走势，每小时随贡献者图一起刷新。
 
 ## 许可
 

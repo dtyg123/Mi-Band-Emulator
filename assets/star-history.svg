@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="768" height="336" viewBox="0 0 768 336" role="img" aria-labelledby="star-title star-desc">
-  <title id="star-title">Star 历史</title>
+  <title id="star-title">Star 星图</title>
   <desc id="star-desc">自 2027-01-01 建仓以来的累计 Star 走势，当前共 0 个 Star，更新于 2027-01-01。</desc>
     <style>
       .t { font-family: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei',sans-serif; }
@@ -32,7 +32,7 @@
 
   <defs><linearGradient id="star-area" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" class="area-from"/><stop offset="100%" class="area-to"/></linearGradient></defs>
   <rect class="bg" width="768" height="336"/>
-  <text class="t title" x="56" y="30">Star 历史</text>
+  <text class="t title" x="56" y="30">Star 星图</text>
   <text class="t total" x="744" y="30" text-anchor="end">0 Star</text>
   <text class="t muted" x="744" y="326" text-anchor="end">更新于 2027-01-01</text>
   <line class="axis" x1="56" y1="290.0" x2="744" y2="290.0"/>

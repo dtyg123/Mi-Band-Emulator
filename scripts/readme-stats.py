@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成 README 使用的贡献者图与 Star 历史图（assets/*.svg）。
+"""生成 README 使用的贡献者图与 Star 星图（assets/*.svg）。
 
 由 .github/workflows/readme-stats.yml 定时运行，只依赖 Python 标准库。
 本地预览：
@@ -312,7 +312,7 @@ def build_star_svg(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
         f'role="img" aria-labelledby="star-title star-desc">'
     )
-    parts.append('  <title id="star-title">Star 历史</title>')
+    parts.append('  <title id="star-title">Star 星图</title>')
     parts.append(
         f'  <desc id="star-desc">自 {start.isoformat()} 建仓以来的累计 Star 走势，'
         f'当前共 {total} 个 Star，更新于 {today.isoformat()}。</desc>'
@@ -323,7 +323,7 @@ def build_star_svg(
                  f'<stop offset="0%" class="area-from"/><stop offset="100%" class="area-to"/>'
                  f'</linearGradient></defs>')
     parts.append(f'  <rect class="bg" width="{w}" height="{h}"/>')
-    parts.append(f'  <text class="t title" x="{left}" y="30">Star 历史</text>')
+    parts.append(f'  <text class="t title" x="{left}" y="30">Star 星图</text>')
     total_label = f"{total} Star" + ("（仅统计最近 5000 个）" if truncated else "")
     parts.append(f'  <text class="t total" x="{w - right}" y="30" text-anchor="end">{escape(total_label)}</text>')
     parts.append(f'  <text class="t muted" x="{w - right}" y="{h - 10}" text-anchor="end">更新于 {today.isoformat()}</text>')

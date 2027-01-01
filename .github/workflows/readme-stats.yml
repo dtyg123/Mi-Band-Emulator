@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   update:
-    name: 刷新贡献者图与 Star 历史图
+    name: 刷新贡献者图与 Star 星图
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
