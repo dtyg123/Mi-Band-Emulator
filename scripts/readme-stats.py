@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -31,18 +32,26 @@ FONT = (
 # 图表宽度保持一致，README 中纵向排列时左右对齐。
 CHART_W = 768
 
-MAX_TILES = 28
+MAX_CONTRIBUTORS = 100
 TILE_W = 96
 TILE_GAP = 10
 TILE_H = 104
 TILE_ROW_GAP = 8
 PAD = 18
-HEADER_H = 38
+# 贡献者图底部“共 N 位贡献者”文字占用的高度。
+FOOTER_H = 38
 
 MAX_STAR_PAGES = 50
 
 
-def request(url: str, token: str | None = None, accept: str = "application/vnd.github+json", raw: bool = False, retries: int = 3):
+def request(
+    url: str,
+    token: str | None = None,
+    accept: str = "application/vnd.github+json",
+    raw: bool = False,
+    retries: int = 3,
+    with_headers: bool = False,
+):
     headers = {"User-Agent": UA, "Accept": accept}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -54,7 +63,9 @@ def request(url: str, token: str | None = None, accept: str = "application/vnd.g
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=30) as resp:
                 body = resp.read()
-            return body if raw else json.loads(body.decode("utf-8"))
+                response_headers = resp.headers
+            payload = body if raw else json.loads(body.decode("utf-8"))
+            return (payload, response_headers) if with_headers else payload
         except urllib.error.HTTPError as exc:
             last_error = exc
             if exc.code not in (429, 500, 502, 503, 504):
@@ -99,7 +110,21 @@ def fetch_star_dates(repo: str, token: str | None, total: int) -> tuple[list[dt.
 
 
 def fetch_contributors(repo: str, token: str | None) -> list[dict]:
-    return request(f"{API}/repos/{repo}/contributors?per_page=100&anon=0", token) or []
+    """按 GitHub 默认排序（提交次数从多到少）返回前 100 位贡献者。"""
+    return request(f"{API}/repos/{repo}/contributors?per_page={MAX_CONTRIBUTORS}&anon=0", token) or []
+
+
+def fetch_contributor_total(repo: str, token: str | None) -> int:
+    """通过分页头统计贡献者总数，不受只展示前 100 位的限制。"""
+    payload, headers = request(f"{API}/repos/{repo}/contributors?per_page=1&anon=0", token, with_headers=True)
+    items = payload or []
+    if not items:
+        return 0
+    link = headers.get("Link", "") if headers else ""
+    match = re.search(r'[?&]page=(\d+)>[^<]*;\s*rel="last"', link)
+    if match:
+        return int(match.group(1))
+    return len(items)
 
 
 def fetch_avatar(url: str) -> tuple[str, str] | None:
@@ -400,27 +425,29 @@ def short_login(login: str, limit: int = 13) -> str:
     return login if len(login) <= limit else login[: limit - 1] + "…"
 
 
-def build_contributors_svg(contributors: list[dict], avatars: dict[str, tuple[str, str] | None]) -> str:
-    entries = contributors[:MAX_TILES]
-    overflow = len(contributors) - len(entries)
-    if overflow > 0:
-        entries = entries[: MAX_TILES - 1]
-
-    tiles = len(entries) + (1 if overflow > 0 else 0)
+def build_contributors_svg(
+    contributors: list[dict],
+    avatars: dict[str, tuple[str, str] | None],
+    total: int | None = None,
+) -> str:
+    entries = contributors[:MAX_CONTRIBUTORS]
+    total = len(contributors) if total is None else max(total, len(contributors))
+    tiles = len(entries)
     cols = max(1, min(tiles, 7))
     rows = max(1, math.ceil(tiles / cols))
     w = CHART_W
     top_pad = 12
-    h = top_pad + rows * TILE_H + (rows - 1) * TILE_ROW_GAP + PAD
+    h = top_pad + rows * TILE_H + (rows - 1) * TILE_ROW_GAP + FOOTER_H
 
-    total = len(contributors)
     parts: list[str] = []
     parts.append(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
         f'role="img" aria-labelledby="contrib-title contrib-desc">'
     )
     parts.append('  <title id="contrib-title">贡献者</title>')
-    parts.append(f'  <desc id="contrib-desc">仓库贡献者头像与提交次数，共 {total} 人，按提交次数排列。</desc>')
+    desc = f"仓库贡献者头像与提交次数，共 {total} 人，按提交次数排列"
+    desc += f"，仅显示前 {MAX_CONTRIBUTORS} 位。" if total > len(entries) else "。"
+    parts.append(f'  <desc id="contrib-desc">{desc}</desc>')
     light, dark = contributor_theme()
     parts.append(style_block(light, dark))
     parts.append(f'  <rect class="bg" width="{w}" height="{h}"/>')
@@ -467,18 +494,10 @@ def build_contributors_svg(contributors: list[dict], avatars: dict[str, tuple[st
             f'  <text class="t count" x="{cx:.1f}" y="{ty + 98:.1f}" text-anchor="middle">{count} 次提交</text>'
         )
 
-    if overflow > 0:
-        tx, ty = tile_origin(len(entries))
-        cx = tx + TILE_W / 2
-        cy = ty + 34
-        parts.append(f'  <circle class="fallback" cx="{cx:.1f}" cy="{cy:.1f}" r="28"/>')
-        parts.append(
-            f'  <text class="t fallback-text" x="{cx:.1f}" y="{cy + 8:.1f}" text-anchor="middle">+{overflow}</text>'
-        )
-        parts.append(f'  <circle class="ring" cx="{cx:.1f}" cy="{cy:.1f}" r="28"/>')
-        parts.append(
-            f'  <text class="t count" x="{cx:.1f}" y="{ty + 90:.1f}" text-anchor="middle">更多贡献者</text>'
-        )
+    footer = f"共 {total} 位贡献者"
+    if total > len(entries):
+        footer += f"，仅显示前 {MAX_CONTRIBUTORS} 位"
+    parts.append(f'  <text class="t count" x="{w / 2:.1f}" y="{h - 12}" text-anchor="middle">{footer}</text>')
 
     if defs:
         parts.insert(4, "  <defs>\n" + "\n".join(defs) + "\n  </defs>")
@@ -522,14 +541,15 @@ def main() -> int:
     star_svg = build_star_svg(star_dates, max(total_stars, len(star_dates)), today, created, truncated)
     write_if_changed(os.path.join(args.out, "star-history.svg"), star_svg)
 
+    # 保持 GitHub 默认顺序（按提交次数从多到少），不再本地重排。
     contributors = fetch_contributors(args.repo, token)
-    contributors.sort(key=lambda item: (-int(item.get("contributions", 0) or 0), str(item.get("login", ""))))
+    total_contributors = max(fetch_contributor_total(args.repo, token), len(contributors))
     avatars: dict[str, tuple[str, str] | None] = {}
-    for item in contributors[:MAX_TILES]:
+    for item in contributors[:MAX_CONTRIBUTORS]:
         login = str(item.get("login", "anonymous"))
         url = item.get("avatar_url")
         avatars[login] = fetch_avatar(url) if url else None
-    contrib_svg = build_contributors_svg(contributors, avatars)
+    contrib_svg = build_contributors_svg(contributors, avatars, total_contributors)
     write_if_changed(os.path.join(args.out, "contributors.svg"), contrib_svg)
     return 0
 
