@@ -323,7 +323,6 @@ def build_star_svg(
                  f'<stop offset="0%" class="area-from"/><stop offset="100%" class="area-to"/>'
                  f'</linearGradient></defs>')
     parts.append(f'  <rect class="bg" width="{w}" height="{h}"/>')
-    parts.append(f'  <text class="t title" x="{left}" y="30">Star 星图</text>')
     total_label = f"{total} Star" + ("（仅统计最近 5000 个）" if truncated else "")
     parts.append(f'  <text class="t total" x="{w - right}" y="30" text-anchor="end">{escape(total_label)}</text>')
     parts.append(f'  <text class="t muted" x="{w - right}" y="{h - 10}" text-anchor="end">更新于 {today.isoformat()}</text>')

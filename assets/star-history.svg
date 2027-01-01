@@ -32,7 +32,6 @@
 
   <defs><linearGradient id="star-area" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" class="area-from"/><stop offset="100%" class="area-to"/></linearGradient></defs>
   <rect class="bg" width="768" height="336"/>
-  <text class="t title" x="56" y="30">Star 星图</text>
   <text class="t total" x="744" y="30" text-anchor="end">0 Star</text>
   <text class="t muted" x="744" y="326" text-anchor="end">更新于 2027-01-01</text>
   <line class="axis" x1="56" y1="290.0" x2="744" y2="290.0"/>
