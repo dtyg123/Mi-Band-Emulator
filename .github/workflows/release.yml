@@ -69,7 +69,9 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: bash rust/build-desktop.sh --test
+        run: |
+          bash rust/build-desktop.sh --test
+          bash rust/build-desktop.sh
 
       - name: Package desktop artifact
         shell: bash
