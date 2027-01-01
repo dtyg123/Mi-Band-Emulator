@@ -178,25 +178,109 @@ def nice_step(raw: float) -> float:
     return 10 * base
 
 
-def build_star_svg(dates: list[dt.date], total: int, today: dt.date, truncated: bool = False) -> str:
+def pchip_slopes(xs: list[float], ys: list[float]) -> list[float]:
+    """Fritsch-Carlson 单调三次 Hermite 斜率，保证平滑曲线只升不降。"""
+    n = len(xs)
+    if n < 2:
+        return [0.0] * n
+    h = [xs[i + 1] - xs[i] for i in range(n - 1)]
+    delta = [(ys[i + 1] - ys[i]) / h[i] if h[i] else 0.0 for i in range(n - 1)]
+    if n == 2:
+        return [delta[0], delta[0]]
+    m = [0.0] * n
+    for i in range(1, n - 1):
+        if delta[i - 1] * delta[i] <= 0:
+            m[i] = 0.0
+        else:
+            w1 = 2 * h[i] + h[i - 1]
+            w2 = h[i] + 2 * h[i - 1]
+            m[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i])
+
+    def endpoint(h0: float, h1: float, d0: float, d1: float) -> float:
+        value = ((2 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+        if value * d0 <= 0:
+            return 0.0
+        if d0 * d1 <= 0 and abs(value) > 3 * abs(d0):
+            return 3 * d0
+        return value
+
+    m[0] = endpoint(h[0], h[1], delta[0], delta[1])
+    m[-1] = endpoint(h[-1], h[-2], delta[-1], delta[-2])
+    return m
+
+
+def smooth_curve(points: list[tuple[float, float]]) -> str:
+    """把点列转成平滑的 SVG 三次贝塞尔路径。"""
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    slopes = pchip_slopes(xs, ys)
+    parts = [f"M {xs[0]:.2f} {ys[0]:.2f}"]
+    for i in range(len(points) - 1):
+        h = xs[i + 1] - xs[i]
+        parts.append(
+            f"C {xs[i] + h / 3:.2f} {ys[i] + slopes[i] * h / 3:.2f} "
+            f"{xs[i + 1] - h / 3:.2f} {ys[i + 1] - slopes[i + 1] * h / 3:.2f} "
+            f"{xs[i + 1]:.2f} {ys[i + 1]:.2f}"
+        )
+    return " ".join(parts)
+
+
+def date_ticks(start: dt.date, end: dt.date) -> list[tuple[dt.date, str]]:
+    """按时间跨度自动选择日期刻度：跨度越长，相邻刻度间隔越大。"""
+    span = (end - start).days
+    if span <= 0:
+        return [(start, start.strftime("%Y-%m-%d"))]
+    if span < 60:
+        step_days = next(s for s in (1, 2, 3, 5, 7, 14) if span / s <= 7)
+        fmt = "%m-%d" if start.year == end.year else "%Y-%m-%d"
+        ticks: list[tuple[dt.date, str]] = []
+        offset = 0
+        while offset <= span:
+            day = start + dt.timedelta(days=offset)
+            ticks.append((day, day.strftime(fmt)))
+            offset += step_days
+        return ticks
+
+    step_months = next(s for s in (1, 2, 3, 6, 12, 24, 60, 120) if span / (s * 30.44) <= 7)
+    fmt = "%Y" if step_months >= 12 else "%Y-%m"
+    base = start.year * 12 + (start.month - 1)
+    ticks = []
+    cursor = dt.date(start.year, start.month, 1)
+    while cursor <= end:
+        index = cursor.year * 12 + (cursor.month - 1) - base
+        if index % step_months == 0 and cursor >= start:
+            ticks.append((cursor, cursor.strftime(fmt)))
+        cursor = dt.date(cursor.year + cursor.month // 12, cursor.month % 12 + 1, 1)
+    if len(ticks) < 2:
+        # 跨度较短且错过月份对齐点时，按天均分 5 个刻度
+        step_days = max(1, round(span / 4))
+        ticks = []
+        for i in range(5):
+            day = min(start + dt.timedelta(days=i * step_days), end)
+            ticks.append((day, day.strftime("%Y-%m-%d")))
+    return ticks
+
+
+def build_star_svg(
+    dates: list[dt.date],
+    total: int,
+    today: dt.date,
+    created: dt.date | None = None,
+    truncated: bool = False,
+) -> str:
     w, h = CHART_W, 336
     left, right, top, bottom = 56, 24, 56, 46
     plot_w, plot_h = w - left - right, h - top - bottom
 
-    def x_of(day: dt.date) -> float:
-        span = (end - start).days or 1
-        return left + (day - start).days / span * plot_w
+    # 横轴从建仓日算起；仓库当天新建时用 1 天的最小跨度避免零宽。
+    start = created or (dates[0] if dates else today)
+    if start > today:
+        start = today
+    end = max(today, dates[-1]) if dates else today
+    span = max((end - start).days, 1)
 
-    if total <= 0:
-        end = today
-        start = today - dt.timedelta(days=29)
-    else:
-        first = dates[0] if dates else today
-        last = dates[-1] if dates else today
-        start = first
-        end = today if today > last else last
-        if (end - start).days < 7:
-            start = end - dt.timedelta(days=7)
+    def x_of(offset_days: float) -> float:
+        return left + offset_days / span * plot_w
 
     ymax_raw = max(total * 1.15, 4.0)
     step = nice_step(ymax_raw / 4)
@@ -205,15 +289,23 @@ def build_star_svg(dates: list[dt.date], total: int, today: dt.date, truncated: 
     def y_of(value: float) -> float:
         return top + plot_h - (value / ymax) * plot_h
 
-    # 按天累计，同一天的多次 Star 合并为一次跳变。
+    # 按天累计，同一天的多次 Star 合并为一个数据点。
     counts: dict[dt.date, int] = {}
     for day in dates:
         counts[day] = counts.get(day, 0) + 1
     running = 0
-    points: list[tuple[dt.date, int]] = []
+    points: list[tuple[float, float]] = []
     for day in sorted(counts):
         running += counts[day]
-        points.append((day, running))
+        points.append((float(max((day - start).days, 0)), float(running)))
+    has_data = total > 0 and bool(points)
+    if has_data:
+        if points[0][0] > 0:
+            points.insert(0, (0.0, 0.0))
+        if points[-1][0] < span:
+            points.append((float(span), points[-1][1]))
+        if len(points) == 1:
+            points.append((float(span), points[0][1]))
 
     parts: list[str] = []
     parts.append(
@@ -222,7 +314,8 @@ def build_star_svg(dates: list[dt.date], total: int, today: dt.date, truncated: 
     )
     parts.append('  <title id="star-title">Star 历史</title>')
     parts.append(
-        f'  <desc id="star-desc">仓库累计 Star 数量走势，当前共 {total} 个 Star，更新于 {today.isoformat()}。</desc>'
+        f'  <desc id="star-desc">自 {start.isoformat()} 建仓以来的累计 Star 走势，'
+        f'当前共 {total} 个 Star，更新于 {today.isoformat()}。</desc>'
     )
     light, dark = star_theme()
     parts.append(style_block(light, dark))
@@ -237,54 +330,49 @@ def build_star_svg(dates: list[dt.date], total: int, today: dt.date, truncated: 
 
     # 横向网格与 Y 轴刻度
     base_y = y_of(0)
-    ticks: list[float] = []
-    if total <= 0 or not points:
-        ticks = [0.0]
+    value_ticks: list[float] = []
+    if not has_data:
+        value_ticks = [0.0]
     else:
         tick = 0.0
         while tick <= ymax + 1e-6:
-            ticks.append(tick)
+            value_ticks.append(tick)
             tick += step
-    for value in ticks:
+    for value in value_ticks:
         y = y_of(value)
         cls = "axis" if value == 0 else "grid"
         parts.append(f'  <line class="{cls}" x1="{left}" y1="{y:.1f}" x2="{w - right}" y2="{y:.1f}"/>')
-        label = f"{value:g}"
-        parts.append(f'  <text class="t axis-label" x="{left - 10}" y="{y + 3.5:.1f}" text-anchor="end">{label}</text>')
-
-    # X 轴日期刻度
-    span_days = (end - start).days or 1
-    fmt = "%Y-%m-%d" if span_days <= 400 else "%Y-%m"
-    ticks = 5
-    for i in range(ticks):
-        day = start + dt.timedelta(days=round(i * span_days / (ticks - 1)))
-        x = x_of(day)
-        anchor = "start" if i == 0 else "end" if i == ticks - 1 else "middle"
         parts.append(
-            f'  <text class="t axis-label" x="{x:.1f}" y="{h - bottom + 18}" text-anchor="{anchor}">{day.strftime(fmt)}</text>'
+            f'  <text class="t axis-label" x="{left - 10}" y="{y + 3.5:.1f}" text-anchor="end">{value:g}</text>'
         )
 
-    if total <= 0 or not points:
+    # X 轴日期刻度：间隔随建仓至今的跨度自动放宽
+    for day, label in date_ticks(start, end):
+        x = x_of(float((day - start).days))
+        if x < left + 16:
+            anchor = "start"
+        elif x > w - right - 16:
+            anchor = "end"
+        else:
+            anchor = "middle"
+        parts.append(
+            f'  <text class="t axis-label" x="{x:.1f}" y="{h - bottom + 18}" text-anchor="{anchor}">{label}</text>'
+        )
+
+    if not has_data:
         parts.append(
             f'  <text class="t empty" x="{left + plot_w / 2:.1f}" y="{top + plot_h / 2:.1f}" '
             f'text-anchor="middle">尚无 Star，等待第一颗星标</text>'
         )
     else:
-        x_start = x_of(start)
-        x_end = x_of(end)
-        line = f"M {x_start:.1f} {base_y:.1f}"
-        prev_y = base_y
-        for day, cum in points:
-            x = x_of(day)
-            y = y_of(cum)
-            line += f" H {x:.1f} V {y:.1f}"
-            prev_y = y
-        line += f" H {x_end:.1f}"
-        area = f"{line} V {base_y:.1f} H {x_start:.1f} Z"
+        pixel_points = [(x_of(offset), y_of(value)) for offset, value in points]
+        curve = smooth_curve(pixel_points)
+        x_left, x_right = x_of(0.0), x_of(float(span))
+        area = f"{curve} L {x_right:.2f} {base_y:.2f} L {x_left:.2f} {base_y:.2f} Z"
         parts.append(f'  <path class="area" d="{area}" fill="url(#star-area)"/>')
-        parts.append(f'  <path class="line" d="{line}"/>')
-        last_day, last_cum = points[-1]
-        parts.append(f'  <circle class="dot" cx="{x_of(last_day):.1f}" cy="{y_of(last_cum):.1f}" r="3.5"/>')
+        parts.append(f'  <path class="line" d="{curve}"/>')
+        last_x, last_y = pixel_points[-1]
+        parts.append(f'  <circle class="dot" cx="{last_x:.2f}" cy="{last_y:.2f}" r="3.5"/>')
 
     parts.append("</svg>")
     return "\n".join(parts) + "\n"
@@ -425,9 +513,13 @@ def main() -> int:
 
     repo_info = fetch_repo(args.repo, token)
     total_stars = int(repo_info.get("stargazers_count", 0) or 0)
+    created_raw = str(repo_info.get("created_at", "") or "")
+    created = None
+    if created_raw:
+        created = dt.datetime.strptime(created_raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).date()
 
     star_dates, truncated = fetch_star_dates(args.repo, token, total_stars)
-    star_svg = build_star_svg(star_dates, max(total_stars, len(star_dates)), today, truncated)
+    star_svg = build_star_svg(star_dates, max(total_stars, len(star_dates)), today, created, truncated)
     write_if_changed(os.path.join(args.out, "star-history.svg"), star_svg)
 
     contributors = fetch_contributors(args.repo, token)

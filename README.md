@@ -163,7 +163,7 @@ git push origin v0.1.0
 
 ## 项目数据
 
-下面两张图由 [`.github/workflows/readme-stats.yml`](.github/workflows/readme-stats.yml) 每天自动重新生成并提交，数据取自 GitHub API；也可以手动运行该工作流立即刷新。
+下面两张图由 [`.github/workflows/readme-stats.yml`](.github/workflows/readme-stats.yml) 每小时自动重新生成，有变化时自动提交，数据取自 GitHub API；也可以手动运行该工作流立即刷新。
 
 [![贡献者](assets/contributors.svg)](https://github.com/dtyg123/Mi-Band-Emulator/graphs/contributors)
 

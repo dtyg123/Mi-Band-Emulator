@@ -2,8 +2,8 @@ name: Update README charts
 
 on:
   schedule:
-    # 每天 UTC 02:23（北京时间 10:23）刷新一次；GitHub 定时任务可能有延迟。
-    - cron: "23 2 * * *"
+    # 每小时第 23 分钟刷新一次；GitHub 定时任务可能有延迟，数据无变化时不会产生提交。
+    - cron: "23 * * * *"
   workflow_dispatch:
 
 permissions:
