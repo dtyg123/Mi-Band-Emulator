@@ -146,7 +146,9 @@ pwsh -File .\rust\p67-smoke.ps1 -Bin .\p67\vela_ap.bin -Zip .\p67\update.zip
 
 ## GitHub Actions 发行版
 
-`.github/workflows/release.yml` 在 Pull Request、推送到 `main`、推送 `v*` 标签或手动运行时触发。Windows、Linux、macOS 和 Android 共用一份平台矩阵，按以下顺序执行：
+Pull Request 和推送到 `main` 时，[仅修改文档](CONTRIBUTING.md#6-pull-request-要求)会跳过整轮 CI。文档与代码一起改动时照常检查和构建。手动运行和推送 `v*` 标签始终可以触发工作流。
+
+`.github/workflows/release.yml` 为 Windows、Linux、macOS 和 Android 共用一份平台矩阵，按以下顺序执行：
 
 1. **检查**：四个平台并行运行 `cargo check --locked`。桌面端还会执行 Release 模式测试，Linux 检查构建脚本语法。任一平台检查失败，整轮发行构建都会跳过。
 2. **构建**：全部检查通过后，四个平台并行构建，直接上传各自的桌面可执行文件或 APK。普通构建只提供 Actions Artifacts，不发布预览版。
