@@ -128,6 +128,27 @@ def fetch_contributor_total(repo: str, token: str | None) -> int:
     return len(items)
 
 
+def fetch_commit_counts(repo: str, token: str | None) -> tuple[dict[str, int], bool]:
+    """直接分页统计默认分支各作者的提交数。
+
+    GitHub 的 contributors 接口返回的 contributions 有缓存延迟（实测 22 次只报 14），
+    因此改为自己遍历 commits 列表，按 author.login 计数；最多翻 100 页（1 万条提交）。
+    """
+    counts: dict[str, int] = {}
+    max_pages = 100
+    for page in range(1, max_pages + 1):
+        items = request(f"{API}/repos/{repo}/commits?per_page=100&page={page}", token) or []
+        for item in items:
+            author = item.get("author") or {}
+            committer = item.get("committer") or {}
+            login = author.get("login") or committer.get("login")
+            if login:
+                counts[login] = counts.get(login, 0) + 1
+        if len(items) < 100:
+            return counts, False
+    return counts, True
+
+
 def fetch_avatar(url: str) -> tuple[str, str] | None:
     """下载 96px 头像并内嵌为 data URI，避免 SVG 引用外部资源失效。"""
     sized = f"{url}{'&' if '?' in url else '?'}s=96"
@@ -545,6 +566,16 @@ def main() -> int:
     # 保持 GitHub 默认顺序（按提交次数从多到少），不再本地重排。
     contributors = fetch_contributors(args.repo, token)
     total_contributors = max(fetch_contributor_total(args.repo, token), len(contributors))
+    commit_counts, counts_truncated = fetch_commit_counts(args.repo, token)
+    for item in contributors:
+        login = str(item.get("login", "anonymous"))
+        api_count = int(item.get("contributions", 0) or 0)
+        actual = commit_counts.get(login)
+        if actual is None:
+            actual = api_count
+        elif counts_truncated:
+            actual = max(actual, api_count)
+        item["contributions"] = actual
     avatars: dict[str, tuple[str, str] | None] = {}
     for item in contributors[:MAX_CONTRIBUTORS]:
         login = str(item.get("login", "anonymous"))
