@@ -2,7 +2,16 @@
 
 用 Rust 实现的 Thumb / Thumb-2 解释器运行手环固件，模拟触摸和配对，测试快应用与表盘。Windows 版支持多标签和独立存档，Android 版通过 JNI 使用同一套仿真核心。指令和外设支持以适配的固件为准。
 
-这是一个非官方项目。**[下载构建产物](https://github.com/dtyg123/Mi-Band-Emulator/actions/workflows/release.yml)**：登录 GitHub，打开一次成功的 `main` 构建，在运行摘要或 Artifacts 中选择对应平台的文件。桌面包解压一次即可，Android 直接下载 APK。文件有保留期限。
+这是一个非官方项目。**[下载模拟器](https://github.com/dtyg123/Mi-Band-Emulator/actions/workflows/release.yml)**：登录 GitHub，打开最近一次成功的 `main` 构建，在运行摘要或 Artifacts 中选择对应平台的文件。每个平台只需下载一个文件，无需解压。文件有保留期限。
+
+| 平台 | 下载文件 | 启动方式 |
+| --- | --- | --- |
+| Windows x64 | `mi-band-emulator-windows-x64.exe` | 双击运行 |
+| Linux x64 | `mi-band-emulator-linux-x64` | `chmod +x mi-band-emulator-linux-x64 && ./mi-band-emulator-linux-x64` |
+| macOS ARM64 | `mi-band-emulator-macos-arm64` | `chmod +x mi-band-emulator-macos-arm64 && ./mi-band-emulator-macos-arm64` |
+| Android ARM64 | `mi-band-emulator-android-arm64.apk` | 安装 APK 后打开应用 |
+
+桌面端请先把程序放入独立的可写目录。Linux 和 macOS 的启动命令在该目录中执行。
 
 首次运行请自行准备有权使用的 **N67CN 3.1.175 完整系统 `.bin`**。程序包含 CPU 解释器，构建和常规测试无需固件。
 
@@ -42,7 +51,7 @@ bash ./rust/build-desktop.sh --test
 
 ## 首次启动
 
-1. 将桌面包解压到可写目录，启动 `n67sim`（Windows 为 `n67sim.exe`）。
+1. 下载的桌面程序按上表启动。自行从源码构建时，运行 `n67sim`（Windows 为 `n67sim.exe`）。
 2. 首次运行若没有基础资源，在弹出的文件选择器中打开 **N67CN 3.1.175 完整系统 .bin**，文件名不限。启动器校验并解包到程序旁的 `guest\`，以后可以直接启动。也可预先放好 `guest\`、`firmware.bin` 或 `系统.bin`。
 3. 选择临时运行或存档，点击“开机”。首次使用时在手环上选择语言，进入“连接设备”，按 **F6** 点击“发起模拟配对”，再在手环上点击“立即体验”。
 
@@ -140,7 +149,7 @@ pwsh -File .\rust\p67-smoke.ps1 -Bin .\p67\vela_ap.bin -Zip .\p67\update.zip
 `.github/workflows/release.yml` 在 Pull Request、推送到 `main`、推送 `v*` 标签或手动运行时触发。Windows、Linux、macOS 和 Android 共用一份平台矩阵，按以下顺序执行：
 
 1. **检查**：四个平台并行运行 `cargo check --locked`。桌面端还会执行 Release 模式测试，Linux 检查构建脚本语法。任一平台检查失败，整轮发行构建都会跳过。
-2. **构建**：全部检查通过后，四个平台并行构建，每个平台上传一个文件：Windows x64 的 ZIP、Linux x64 和 macOS ARM64 的 tar.gz、Android ARM64 的 APK。普通构建只提供 Actions Artifacts，不发布预览版。
+2. **构建**：全部检查通过后，四个平台并行构建，直接上传各自的桌面可执行文件或 APK。普通构建只提供 Actions Artifacts，不发布预览版。
 3. **发布**：仅对 `v*` 标签，在全部构建成功后发布 GitHub Release。示例：
 
 ```bash
@@ -151,5 +160,7 @@ git push origin v0.1.0
 普通 CI 的 APK 使用每次构建独立生成的临时签名。不同签名的版本无法覆盖安装；卸载会删除应用数据，请提前备份。正式标签产物中的 `-unsigned.apk` 需要维护者签名后才能安装。
 
 ## 许可
+
+桌面可执行文件内含许可证和第三方说明，无需导入系统即可查看。Linux 和 macOS 在启动命令后加 `--license`，Windows 在 PowerShell 中运行 `.\mi-band-emulator-windows-x64.exe --license | Out-Host`。
 
 本项目自有代码采用 [MIT](LICENSE)。各依赖适用各自的许可证。固件和厂商资源由权利人保留权利。分享任何包含额外资源的构建产物前，请先阅读[第三方组件与资源说明](THIRD_PARTY.md)。

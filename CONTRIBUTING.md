@@ -60,7 +60,9 @@ Android 构建结束后应以脚本输出的实际 APK 路径为准。Release �
 
 `.github/workflows/release.yml` 使用同一份矩阵检查和构建 Windows x64、Linux x64、macOS ARM64 和 Android ARM64。四个平台均执行 `cargo check --locked`，桌面端额外运行 Release 模式测试，Linux 还会检查构建脚本语法。任一检查失败，所有平台都跳过发行构建和发布。
 
-每个平台通过 Actions Artifacts 提供一个文件：Windows ZIP、Linux 和 macOS 的 tar.gz、Android APK。上传时保留原文件格式。普通构建使用临时密钥签署 APK，首次启动由使用者导入自己的系统包。CI 不需要私有运行资源或下载地址。仅推送 `v*` 标签时发布正式 Release，其中 APK 仍需维护者签名。
+每个平台只上传一个原始文件：Windows 的 `.exe`、Linux 和 macOS 的无扩展名可执行文件、Android 的 `.apk`。修改工作流时，请确认从 Actions 下载后无需解压。Linux 和 macOS 下载后可能需要先用 `chmod +x` 赋予执行权限。
+
+普通构建使用临时密钥签署 APK，首次启动由使用者导入自己的系统包。CI 不需要私有运行资源或下载地址。仅推送 `v*` 标签时发布正式 Release，其中 APK 仍需维护者签名。
 
 ## 4. 代码和资源要求
 

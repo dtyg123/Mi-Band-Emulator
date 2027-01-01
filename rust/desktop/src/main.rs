@@ -61,15 +61,22 @@ fn startup_error(code: i32, message: String) -> ! {
 }
 
 fn main() {
+    let argument = env::args_os().nth(1);
+    if argument.as_ref().is_some_and(|arg| arg == "--license") {
+        // Single-file downloads carry the notices even without a guest system.
+        std::print!(
+            "{}\n{}",
+            include_str!("../../../LICENSE"),
+            include_str!("../../../THIRD_PARTY.md")
+        );
+        return;
+    }
     let root = find_project_root()
         .or_else(|| env::current_exe().ok()?.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let root = root.canonicalize().unwrap_or(root);
     let log = LogBuffer::default();
-    let selected = env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .filter(|p| !p.is_dir());
+    let selected = argument.map(PathBuf::from).filter(|p| !p.is_dir());
     let mut source = selected.or_else(|| env::var_os("N67_AP").map(PathBuf::from));
     let (project, image) = logged(&log, || {
         match ensure_guest(&root, &mut source) {
