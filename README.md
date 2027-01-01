@@ -19,7 +19,7 @@
 | --- | --- | --- |
 | Windows x64 | N67CN 3.1.175 | 触摸、多标签、存档、模拟连接、运动数据、时间、电源、应用与表盘安装、文件管理 |
 | Windows x64 | P67CN 3.101.042 | 启动、画面、触摸与电源控制。仍需 N67CN 基础资源。 |
-| Linux x64 | N67CN 3.1.175 | 共用桌面核心；文件选择器需要 XDG Desktop Portal |
+| Linux x64 | N67CN 3.1.175 | 共用桌面核心。文件选择器需要 XDG Desktop Portal |
 | macOS ARM64 | N67CN 3.1.175 | 共用桌面核心，使用原生文件选择器 |
 | Android ARM64 | N67CN 3.1.175 | 触摸、模拟配对、步数与目标同步、查找手环、重启和关机。尚未完成真机验证。 |
 
@@ -38,7 +38,7 @@ cargo test --locked --release --manifest-path .\rust\Cargo.toml
 
 ## 在 Linux 和 macOS 上构建
 
-Linux 需要 Rust stable、`pkg-config`、`libdbus-1-dev` 和可用的 XDG Desktop Portal；macOS 需要 Rust stable 和 Xcode Command Line Tools。
+Linux 需要 Rust stable、`pkg-config`、`libdbus-1-dev` 和可用的 XDG Desktop Portal。macOS 需要 Rust stable 和 Xcode Command Line Tools。
 
 ```bash
 git clone https://github.com/dtyg123/Mi-Band-Emulator.git
@@ -57,7 +57,7 @@ bash ./rust/build-desktop.sh --test
 
 **切换系统**：在开机前点击“导入系统 .bin”，或把一个 `.bin` 拖入启动器。校验通过后会显示文件名，再选择临时模式或对应存档，点击“开机”。仅当前标签切换系统，其他运行中的手环不受影响。“恢复默认”可切回基础系统。切换不会覆盖 `guest\` 或删除存档，重新打开程序后需再次选择外部镜像。
 
-已有基础系统时可导入与 N67CN 3.1.175 布局兼容的完整系统包或 AP 裸镜像；单独的 `vela_ap.bin` 无法替代首次启动所需的系统资源。P67CN 还需下述配套资源。开机后的文件拖放仍由安装器或文件管理器处理。
+已有基础系统时可导入与 N67CN 3.1.175 布局兼容的完整系统包或 AP 裸镜像。单独的 `vela_ap.bin` 无法替代首次启动所需的系统资源。P67CN 还需下述配套资源。开机后的文件拖放仍由安装器或文件管理器处理。
 
 ```text
 Mi-Band-Emulator/
@@ -159,13 +159,13 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-普通 CI 的 APK 使用每次构建独立生成的临时签名。不同签名的版本无法覆盖安装；卸载会删除应用数据，请提前备份。正式标签产物中的 `-unsigned.apk` 需要维护者签名后才能安装。
+普通 CI 的 APK 使用每次构建独立生成的临时签名。不同签名的版本无法覆盖安装。卸载会删除应用数据，请提前备份。正式标签产物中的 `-unsigned.apk` 需要维护者签名后才能安装。
 
 ## 贡献者
 
 [![贡献者](assets/contributors.svg)](https://github.com/dtyg123/Mi-Band-Emulator/graphs/contributors)
 
-本图由 [`.github/workflows/readme-stats.yml`](.github/workflows/readme-stats.yml) 每小时自动重新生成，有变化时自动提交，数据取自 GitHub API；也可以手动运行该工作流立即刷新。贡献者按 GitHub 默认顺序（提交次数从多到少）排列，最多展示前 98 位（7 列排满 14 行），图底部标注贡献者总数。
+本图由 [`.github/workflows/readme-stats.yml`](.github/workflows/readme-stats.yml) 每小时自动重新生成，有变化时自动提交，数据取自 GitHub API。也可以手动运行该工作流立即刷新。贡献者按 GitHub 默认顺序（提交次数从多到少）排列，最多展示前 98 位（7 列排满 14 行），图底部标注贡献者总数。
 
 ## Star 星图
 
