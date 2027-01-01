@@ -139,7 +139,11 @@ pwsh -File .\rust\p67-smoke.ps1 -Bin .\p67\vela_ap.bin -Zip .\p67\update.zip
 
 ## GitHub Actions 发行版
 
-`.github/workflows/release.yml` 会在 Pull Request、推送到 `main` 或手动运行时并行构建四个平台。Actions 产物包括 Windows x64 的 ZIP、Linux x64 和 macOS ARM64 的 tar.gz，以及包含 Android ARM64 JNI 动态库的 tar.gz。推送 `v*` 标签后，工作流会在所有平台构建成功后将归档发布到 GitHub Release：
+`.github/workflows/release.yml` 在 Pull Request、推送到 `main`、推送 `v*` 标签或手动运行时触发。Windows、Linux、macOS 和 Android 共用一份平台矩阵，按以下顺序执行：
+
+1. **检查**：四个平台并行运行 `cargo check --locked`。桌面端还会执行 Release 模式测试，Linux 检查构建脚本语法。任一平台检查失败，整轮发行构建都会跳过。
+2. **构建**：全部检查通过后，四个平台并行构建并上传归档：Windows x64 的 ZIP、Linux x64 和 macOS ARM64 的 tar.gz，以及包含 Android ARM64 JNI 动态库的 tar.gz。
+3. **发布**：仅对 `v*` 标签，在全部构建成功后发布 GitHub Release。示例：
 
 ```bash
 git tag v0.1.0

@@ -50,7 +50,9 @@ Android 构建结束后应以脚本输出的实际 APK 路径为准。Release �
 
 ### 云端构建
 
-`.github/workflows/release.yml` 使用 GitHub Actions 在 Windows、Linux、macOS 和 Ubuntu runner 上并行构建。桌面构建和 Android ARM64 原生库不依赖本机路径；Android APK 还需要维护者在仓库 Secrets 中配置有权使用的资源地址：
+`.github/workflows/release.yml` 使用同一份矩阵检查和构建 Windows x64、Linux x64、macOS ARM64 和 Android ARM64。四个平台均执行 `cargo check --locked`，桌面端额外运行 Release 模式测试，Linux 还会检查构建脚本语法。任一检查失败，所有平台都跳过发行构建和发布。
+
+Android 原生库的检查无需私有资源。构建 APK 需要维护者在仓库 Secrets 中配置有权使用的资源地址：
 
 - `N67_ANDROID_GUEST_URL`：受限 `guest` 资源压缩包地址；
 - `N67_ANDROID_UNICORN_URL`：Android ARM64 `libunicorn.so` 地址。
@@ -87,7 +89,7 @@ Pull Request 标题应准确概括变更。正文建议包含：
 - 资源、权限或兼容性影响；
 - 已知问题和后续工作。
 
-CI 必须通过后才能合并。`.github/workflows/release.yml` 在 Pull Request、推送到 `main` 和手动运行时并行构建 Windows、Linux、macOS 和 Android 原生库。推送 `v*` 标签时，CI 会在各平台构建成功后创建 GitHub Release 并上传构建产物。
+CI 必须通过后才能合并。Pull Request、推送到 `main`、推送 `v*` 标签和手动运行都会触发检查。检查全部通过后，四个平台并行构建。只有 `v*` 标签在构建全部成功后才会创建 GitHub Release。
 
 ## 7. Issue 和安全问题
 

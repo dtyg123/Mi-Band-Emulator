@@ -16,31 +16,54 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  desktop:
-    name: Desktop ${{ matrix.platform }}
-    strategy:
+  check:
+    name: 检查 / ${{ matrix.platform }}
+    strategy: &platforms
       fail-fast: false
       matrix:
         include:
           - platform: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            crate: n67sim
             executable: n67sim.exe
+            artifact: desktop-windows-x64
           - platform: linux-x64
             os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            crate: n67sim
             executable: n67sim
+            artifact: desktop-linux-x64
           - platform: macos-arm64
             os: macos-15
             target: aarch64-apple-darwin
+            crate: n67sim
             executable: n67sim
+            artifact: desktop-macos-arm64
+          - platform: android-arm64
+            os: ubuntu-24.04
+            target: aarch64-linux-android
+            crate: n67-android
+            executable: libn67_android.so
+            artifact: android-arm64
     runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
+      - &checkout
+        name: Check out source
+        uses: actions/checkout@v6
 
-      - name: Install Linux desktop dependencies
-        if: runner.os == 'Linux'
+      - name: Check build scripts
+        if: matrix.platform == 'linux-x64'
+        run: |
+          for script in rust/build-*.sh; do
+            bash -n "$script"
+          done
+
+      - &linux-deps
+        name: Install Linux desktop dependencies
+        if: matrix.platform == 'linux-x64'
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
@@ -60,86 +83,81 @@ jobs:
             libxrandr-dev \
             pkg-config
 
-      - name: Install Rust
+      - &rust
+        name: Install Rust
+        id: rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build and test desktop target
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          bash rust/build-desktop.sh --test
-          bash rust/build-desktop.sh
-
-      - name: Package desktop artifact
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          PLATFORM: ${{ matrix.platform }}
-          EXECUTABLE: ${{ matrix.executable }}
-        run: |
-          set -euo pipefail
-          package="package/$PLATFORM"
-          mkdir -p "$package"
-          cp "rust/target/$TARGET/release/$EXECUTABLE" "$package/$EXECUTABLE"
-          for file in README.md LICENSE THIRD_PARTY.md; do
-            cp "$file" "$package/"
-          done
-          if [[ "$RUNNER_OS" != 'Windows' ]]; then
-            tar -C "$package" -czf "package/mi-band-emulator-$PLATFORM.tar.gz" .
-          fi
-
-      - name: Create Windows ZIP
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: Compress-Archive -Path 'package/${{ matrix.platform }}/*' -DestinationPath 'package/mi-band-emulator-${{ matrix.platform }}.zip'
-
-      - name: Upload desktop artifact
-        uses: actions/upload-artifact@v4
+      # Share the desktop test dependencies with the release runner. No Android assets.
+      - &cargo-cache
+        name: Cache desktop dependencies
+        if: matrix.crate == 'n67sim'
+        uses: actions/cache@v5
         with:
-          name: desktop-${{ matrix.platform }}
-          path: package/mi-band-emulator-${{ matrix.platform }}.*
-          if-no-files-found: error
+          key: cargo-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml') }}
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            rust/target/release
+            rust/target/${{ matrix.target }}/release
 
-  android:
-    name: Android ARM64
-    runs-on: ubuntu-24.04
+      - name: Check Rust target
+        shell: bash
+        run: cargo check --locked --manifest-path rust/Cargo.toml --target "$TARGET" -p "${{ matrix.crate }}"
+
+      - name: Run desktop tests
+        if: matrix.crate == 'n67sim'
+        shell: bash
+        run: bash rust/build-desktop.sh --test
+
+  build:
+    name: 构建 / ${{ matrix.platform }}
+    needs: check
+    strategy: *platforms
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
+      - *checkout
+      - *linux-deps
+      - *rust
+      - *cargo-cache
 
       - name: Set up Java
-        uses: actions/setup-java@v4
+        if: matrix.crate == 'n67-android'
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        if: matrix.crate == 'n67-android'
+        uses: android-actions/setup-android@v4
         with:
           accept-android-sdk-licenses: true
           packages: platform-tools
 
       - name: Install Android NDK
+        if: matrix.crate == 'n67-android'
         shell: bash
         run: |
           sdkmanager "ndk;28.2.13676358"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-
-      - name: Build Android native library
-        env:
-          TARGET: aarch64-linux-android
-        run: bash rust/build-android.sh
+      - name: Build release target
+        shell: bash
+        run: |
+          if [[ "$PLATFORM" == android-arm64 ]]; then
+            bash rust/build-android.sh
+          else
+            bash rust/build-desktop.sh
+          fi
 
       - name: Prepare optional private Android runtime
-        if: github.event_name != 'pull_request'
+        if: matrix.crate == 'n67-android' && github.event_name != 'pull_request'
         id: runtime
         shell: bash
         env:
@@ -165,7 +183,7 @@ jobs:
 
       - name: Set up Gradle
         if: steps.runtime.outputs.ready == 'true'
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: "9.5.1"
 
@@ -176,37 +194,48 @@ jobs:
           bash rust/build-apk.sh --skip-rust --release
           test -s rust/android/app/build/outputs/apk/release/app-release-unsigned.apk
 
-      - name: Package Android artifact
+      - name: Package release
         shell: bash
         env:
+          EXECUTABLE: ${{ matrix.executable }}
           PUBLISH_APK: ${{ steps.runtime.outputs.ready == 'true' && vars.N67_PUBLISH_APK == 'true' }}
         run: |
           set -euo pipefail
-          mkdir -p package/android-arm64
-          cp rust/target/aarch64-linux-android/release/libn67_android.so package/android-arm64/
-          cp README.md LICENSE THIRD_PARTY.md package/android-arm64/
+          package="package/$PLATFORM"
+          mkdir -p "$package"
+          cp "rust/target/$TARGET/release/$EXECUTABLE" "$package/"
+          for file in README.md LICENSE THIRD_PARTY.md; do
+            cp "$file" "$package/"
+          done
           if [[ "$PUBLISH_APK" == 'true' ]]; then
-            cp rust/android/app/build/outputs/apk/release/app-release-unsigned.apk package/android-arm64/
+            cp rust/android/app/build/outputs/apk/release/app-release-unsigned.apk "$package/"
           fi
-          tar -C package/android-arm64 -czf package/mi-band-emulator-android-arm64.tar.gz .
+          if [[ "$RUNNER_OS" != 'Windows' ]]; then
+            tar -C "$package" -czf "package/mi-band-emulator-$PLATFORM.tar.gz" .
+          fi
 
-      - name: Upload Android artifact
-        uses: actions/upload-artifact@v4
+      - name: Create Windows ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "package/$env:PLATFORM/*" -DestinationPath "package/mi-band-emulator-$env:PLATFORM.zip"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v6
         with:
-          name: android-arm64
-          path: package/mi-band-emulator-android-arm64.tar.gz
+          name: ${{ matrix.artifact }}
+          path: package/mi-band-emulator-${{ matrix.platform }}.*
           if-no-files-found: error
 
   release:
-    name: Publish GitHub release
+    name: 发布 GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [desktop, android]
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: release-assets
           merge-multiple: true
