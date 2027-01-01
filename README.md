@@ -17,6 +17,14 @@
 
 ### 1. 下载模拟器
 
+提供两种下载方式，下载到的文件都按下表选择对应平台：
+
+**方式一：GitHub Release（推荐）**
+
+前往 [Releases 发行版页面](https://github.com/dtyg123/Mi-Band-Emulator/releases)下载对应平台的附件。发行版由 `v*` 标签触发构建并经过完整 CI 检查后发布，适合长期留存。目前正式发行版尚未发布，发布后会自动出现在该页面。
+
+**方式二：Actions 构建产物**
+
 登录 GitHub，打开[最近一次成功的 `main` 构建](https://github.com/dtyg123/Mi-Band-Emulator/actions/workflows/release.yml)，在运行摘要或 Artifacts 中选择对应平台的文件。每个平台只需下载一个文件，无需解压。文件有保留期限。
 
 | 平台 | 下载文件 | 启动方式 |
