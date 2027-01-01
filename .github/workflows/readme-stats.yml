@@ -1,0 +1,39 @@
+name: Update README charts
+
+on:
+  schedule:
+    # 每天 UTC 02:23（北京时间 10:23）刷新一次；GitHub 定时任务可能有延迟。
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: readme-charts
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: 刷新贡献者图与 Star 历史图
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Regenerate charts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/readme-stats.py --repo "$GITHUB_REPOSITORY" --out assets
+
+      - name: Commit changes
+        run: |
+          if [ -z "$(git status --porcelain -- assets)" ]; then
+            echo "统计图无变化"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets
+          git commit -m "docs: 自动更新贡献者与 Star 统计图"
+          git push

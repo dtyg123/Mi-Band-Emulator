@@ -161,6 +161,14 @@ git push origin v0.1.0
 
 普通 CI 的 APK 使用每次构建独立生成的临时签名。不同签名的版本无法覆盖安装；卸载会删除应用数据，请提前备份。正式标签产物中的 `-unsigned.apk` 需要维护者签名后才能安装。
 
+## 项目数据
+
+下面两张图由 [`.github/workflows/readme-stats.yml`](.github/workflows/readme-stats.yml) 每天自动重新生成并提交，数据取自 GitHub API；也可以手动运行该工作流立即刷新。
+
+[![贡献者](assets/contributors.svg)](https://github.com/dtyg123/Mi-Band-Emulator/graphs/contributors)
+
+[![Star 历史](assets/star-history.svg)](https://github.com/dtyg123/Mi-Band-Emulator/stargazers)
+
 ## 许可
 
 桌面可执行文件内含许可证和第三方说明，无需导入系统即可查看。Linux 和 macOS 在启动命令后加 `--license`，Windows 在 PowerShell 中运行 `.\mi-band-emulator-windows-x64.exe --license | Out-Host`。
