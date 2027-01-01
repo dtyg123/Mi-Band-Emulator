@@ -36,7 +36,7 @@ CHART_W = 768
 MAX_CONTRIBUTORS = 98
 TILE_W = 96
 TILE_GAP = 10
-TILE_H = 104
+TILE_H = 88
 TILE_ROW_GAP = 8
 PAD = 18
 # 贡献者图底部“共 N 位贡献者”文字占用的高度。
@@ -126,27 +126,6 @@ def fetch_contributor_total(repo: str, token: str | None) -> int:
     if match:
         return int(match.group(1))
     return len(items)
-
-
-def fetch_commit_counts(repo: str, token: str | None) -> tuple[dict[str, int], bool]:
-    """直接分页统计默认分支各作者的提交数。
-
-    GitHub 的 contributors 接口返回的 contributions 有缓存延迟（实测 22 次只报 14），
-    因此改为自己遍历 commits 列表，按 author.login 计数；最多翻 100 页（1 万条提交）。
-    """
-    counts: dict[str, int] = {}
-    max_pages = 100
-    for page in range(1, max_pages + 1):
-        items = request(f"{API}/repos/{repo}/commits?per_page=100&page={page}", token) or []
-        for item in items:
-            author = item.get("author") or {}
-            committer = item.get("committer") or {}
-            login = author.get("login") or committer.get("login")
-            if login:
-                counts[login] = counts.get(login, 0) + 1
-        if len(items) < 100:
-            return counts, False
-    return counts, True
 
 
 def fetch_avatar(url: str) -> tuple[str, str] | None:
@@ -467,7 +446,7 @@ def build_contributors_svg(
         f'role="img" aria-labelledby="contrib-title contrib-desc">'
     )
     parts.append('  <title id="contrib-title">贡献者</title>')
-    desc = f"仓库贡献者头像与提交次数，共 {total} 人，按提交次数排列"
+    desc = f"仓库贡献者头像与昵称，共 {total} 人"
     desc += f"，仅显示前 {MAX_CONTRIBUTORS} 位。" if total > len(entries) else "。"
     parts.append(f'  <desc id="contrib-desc">{desc}</desc>')
     light, dark = contributor_theme()
@@ -490,7 +469,6 @@ def build_contributors_svg(
         cx = tx + TILE_W / 2
         cy = ty + 34
         login = str(item.get("login", "anonymous"))
-        count = int(item.get("contributions", 0) or 0)
         avatar = avatars.get(login)
         if avatar:
             mime, b64 = avatar
@@ -511,9 +489,6 @@ def build_contributors_svg(
         parts.append(f'  <circle class="ring" cx="{cx:.1f}" cy="{cy:.1f}" r="28"/>')
         parts.append(
             f'  <text class="t login" x="{cx:.1f}" y="{ty + 82:.1f}" text-anchor="middle">{escape(short_login(login))}</text>'
-        )
-        parts.append(
-            f'  <text class="t count" x="{cx:.1f}" y="{ty + 98:.1f}" text-anchor="middle">{count} 次提交</text>'
         )
 
     footer = f"共 {total} 位贡献者"
@@ -566,16 +541,6 @@ def main() -> int:
     # 保持 GitHub 默认顺序（按提交次数从多到少），不再本地重排。
     contributors = fetch_contributors(args.repo, token)
     total_contributors = max(fetch_contributor_total(args.repo, token), len(contributors))
-    commit_counts, counts_truncated = fetch_commit_counts(args.repo, token)
-    for item in contributors:
-        login = str(item.get("login", "anonymous"))
-        api_count = int(item.get("contributions", 0) or 0)
-        actual = commit_counts.get(login)
-        if actual is None:
-            actual = api_count
-        elif counts_truncated:
-            actual = max(actual, api_count)
-        item["contributions"] = actual
     avatars: dict[str, tuple[str, str] | None] = {}
     for item in contributors[:MAX_CONTRIBUTORS]:
         login = str(item.get("login", "anonymous"))
