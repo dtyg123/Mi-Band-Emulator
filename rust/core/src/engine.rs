@@ -411,7 +411,6 @@ struct EngineState {
     error: Option<String>,
     steps: u64,
     instruction_limit: usize,
-    blocks_left: u32,
     saved_log_len: usize,
     last_log_write: Instant,
 
@@ -739,10 +738,14 @@ impl Engine {
             self.resume_before_slice(start);
         }
         let pc = self.state.pc;
-        self.state.blocks_left = SLICE_BLOCKS;
+        let budget = if self.state.instruction_limit == 0 {
+            SLICE_BLOCKS as usize
+        } else {
+            usize::MAX
+        };
         let err = self
             .cpu
-            .run(pc | 1, self.state.instruction_limit);
+            .run_slice(pc | 1, self.state.instruction_limit, budget);
         self.state.steps += 1;
         if err != 0 {
             let message = format!(
@@ -1633,7 +1636,6 @@ impl EngineState {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0),
-            blocks_left: 0,
             saved_log_len: 0,
             last_log_write: Instant::now(),
             clocks: std::array::from_fn(|_| HashMap::new()),
@@ -1836,7 +1838,6 @@ impl EngineState {
         let p67 = self.base == p67::BASE;
         if p67 || self.ticks % 4 == 0 {
             self.idle_pause = Some(Duration::from_millis(if p67 { 8 } else { 4 }));
-            self.blocks_left = 0;
         }
     }
 
@@ -1907,13 +1908,10 @@ const REGS: [Option<i32>; 54] = [
 
 unsafe fn configure(uc: &mut Cpu, state_ptr: *mut EngineState) {
     let s = &mut *state_ptr;
-    for alias in [0xc000000u64, 0x28000000, 0x2c000000] {
-        uc.mem_map_ptr(
-            alias,
-            NOR_SIZE as u64,
-            s.nor.as_mut_ptr() as *mut c_void,
-        );
-    }
+    uc.map_flash(
+        &[0x08000000, 0x0c000000, 0x28000000, 0x2c000000],
+        &mut s.nor,
+    );
     for alias in [0xa0000000u64, 0xc0000000] {
         uc.mem_map_ptr(
             alias,
@@ -2013,14 +2011,6 @@ unsafe fn configure(uc: &mut Cpu, state_ptr: *mut EngineState) {
     uc.reg_write(reg::SP, 0x2015fe60);
 
     let ud = state_ptr as *mut c_void;
-    if s.instruction_limit == 0 {
-        uc.hook_add(
-            Hook::Block(slice_hook),
-            ud,
-            1,
-            0,
-        );
-    }
     uc.hook_add(
         Hook::Fault(mem_fault),
         ud,
@@ -2324,15 +2314,6 @@ fn must_write_u32(uc: &Cpu, address: u64, value: u32) {
 }
 
 // ---- ARM execution hooks -------------------------------------------------
-
-unsafe extern "C" fn slice_hook(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
-    let s = &mut *(data as *mut EngineState);
-    if s.blocks_left == 0 {
-        s.ops.emu_stop();
-    } else {
-        s.blocks_left -= 1;
-    }
-}
 
 unsafe extern "C" fn mem_fault(
     _uc: CpuHandle,

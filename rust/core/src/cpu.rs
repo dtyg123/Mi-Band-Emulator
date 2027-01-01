@@ -1,6 +1,7 @@
-//! Thumb interpreter for the M-profile cores used by the two virtual boards.
+//! Thumb execution core for the M-profile cores used by the two virtual boards.
 //! The board can change the saved register file during a device callback. The
 //! interpreter owns the live registers and only synchronizes at those boundaries.
+mod blocks;
 mod bus;
 mod float;
 mod narrow;
@@ -72,7 +73,6 @@ type AccessFn = unsafe extern "C" fn(CpuHandle, i32, u64, u32, i64, *mut c_void)
 #[derive(Clone, Copy)]
 pub(crate) enum Hook {
     Code(CodeFn),
-    Block(CodeFn),
     Read(AccessFn),
     Write(AccessFn),
     Interrupt(unsafe extern "C" fn(CpuHandle, u32, *mut c_void)),
@@ -119,7 +119,7 @@ pub(crate) struct Cpu {
     bus: Rc<Bus>,
     flags: Box<[u8]>,
     code: std::collections::HashMap<u32, Vec<(CodeFn, *mut c_void)>>,
-    block: Option<(CodeFn, *mut c_void)>,
+    blocks: blocks::Dispatcher,
     hooks: Vec<(Hook, *mut c_void, u32, u32)>,
     new_block: bool,
     instruction: u32,
@@ -139,7 +139,7 @@ impl Cpu {
             bus: Rc::new(Bus::new()),
             flags: vec![0; 1 << 20].into_boxed_slice(),
             code: Default::default(),
-            block: None,
+            blocks: blocks::Dispatcher::new(),
             hooks: Vec::new(),
             new_block: true,
             instruction: 0,
@@ -166,8 +166,8 @@ impl Cpu {
                 assert_eq!(lo, hi);
                 self.code.entry(lo).or_default().push((cb, ud));
                 self.flags[lo as usize >> 12] |= 1;
+                self.blocks.invalidate();
             }
-            Hook::Block(cb) => self.block = Some((cb, ud)),
             _ => {
                 if matches!(hook, Hook::Read(_) | Hook::Write(_)) {
                     for f in &mut self.flags[(lo as usize >> 12)..=(hi as usize >> 12)] {
@@ -324,85 +324,75 @@ impl Cpu {
         }
         format!("未支持的 Thumb 指令 {:08x}", self.instruction)
     }
-    pub fn run(&mut self, begin: u64, count: usize) -> i32 {
+    #[cfg(test)]
+    fn run(&mut self, begin: u64, count: usize) -> i32 {
+        self.run_slice(begin, count, usize::MAX)
+    }
+    pub fn run_slice(&mut self, begin: u64, count: usize, blocks: usize) -> i32 {
         self.restore_regs();
         self.branch(begin as u32);
         self.bus.stop.set(false);
         self.fault.set(None);
-        let result = self.execute(count);
+        // Keep the mutable cache separate from the live registers during callbacks.
+        let mut dispatcher = std::mem::take(&mut self.blocks);
+        let result = dispatcher.execute(self, count, blocks);
+        self.blocks = dispatcher;
         self.save_regs();
         result.err().unwrap_or(0)
     }
-    fn execute(&mut self, count: usize) -> Result<(), i32> {
-        let mut remaining = if count == 0 { usize::MAX } else { count };
-        let mut sequential = 0;
-        while remaining != 0 && !self.bus.stop.get() {
-            let pc = self.r[15];
-            if pc == 0 {
-                break;
-            }
-            if self.new_block || sequential == 64 {
-                self.new_block = false;
-                sequential = 0;
-                if let Some((cb, ud)) = self.block {
-                    // The board's time slice counter only calls emu_stop.
-                    unsafe { cb(ptr::null_mut(), pc as u64, 0, ud) }
-                    if self.bus.stop.get() {
-                        break;
-                    }
+    pub fn execution_stats(&self) -> String {
+        self.blocks.summary()
+    }
+    // Single-instruction path for hooks, split fetches, IT and reference runs.
+    fn single(&mut self, pc: u32) -> Result<(), i32> {
+        let a = self.fetch(pc)? as u32;
+        let bytes = if a >= 0xe800 { 4 } else { 2 };
+        let it = self.it;
+        let take = it == 0 || self.condition((it >> 4) as u32);
+        if take && self.flags[pc as usize >> 12] & 1 != 0 {
+            if let Some(cbs) = self.code.get(&pc) {
+                self.save_regs();
+                for &(cb, ud) in cbs {
+                    unsafe { cb(ptr::null_mut(), pc as u64, bytes, ud) }
+                }
+                self.restore_regs();
+                if self.r[15] != pc || self.bus.stop.get() {
+                    self.new_block = true;
+                    return Ok(());
                 }
             }
-            remaining -= 1;
-            sequential += 1;
-            let a = self.fetch(pc)? as u32;
-            let bytes = if a >= 0xe800 { 4 } else { 2 };
-            let it = self.it;
-            let take = it == 0 || self.condition((it >> 4) as u32);
-            if take && self.flags[pc as usize >> 12] & 1 != 0 {
-                if let Some(cbs) = self.code.get(&pc) {
-                    self.save_regs();
-                    for &(cb, ud) in cbs {
-                        unsafe { cb(ptr::null_mut(), pc as u64, bytes, ud) }
-                    }
-                    self.restore_regs();
-                    if self.r[15] != pc || self.bus.stop.get() {
-                        self.new_block = true;
-                        continue;
-                    }
-                }
-            }
-            // A failed fetch must leave PC on the faulting instruction. Fetch the
-            // entire instruction even when its IT condition suppresses execution.
-            let b = if bytes == 4 {
-                self.fetch(pc.wrapping_add(2))? as u32
+        }
+        // A failed fetch must leave PC on the faulting instruction. Fetch the
+        // entire instruction even when its IT condition suppresses execution.
+        let b = if bytes == 4 {
+            self.fetch(pc.wrapping_add(2))? as u32
+        } else {
+            0
+        };
+        self.r[15] = pc.wrapping_add(bytes);
+        if take {
+            let result = if bytes == 2 {
+                self.instruction = a;
+                self.narrow(pc, a as u16)
             } else {
-                0
-            };
-            self.r[15] = pc.wrapping_add(bytes);
-            if take {
-                let result = if bytes == 2 {
-                    self.instruction = a;
-                    self.narrow(pc, a as u16)
-                } else {
-                    self.instruction = (a << 16) | b;
-                    match a {
-                        0xe800..=0xe9ff | 0xf800..=0xf9ff => self.transfer(pc, a, b),
-                        0xec00..=0xefff | 0xfc00..=0xffff => self.float(pc, a, b),
-                        _ => self.wide(pc, a, b),
-                    }
-                };
-                if let Err(e) = result {
-                    self.r[15] = pc;
-                    return Err(e);
+                self.instruction = (a << 16) | b;
+                match a {
+                    0xe800..=0xe9ff | 0xf800..=0xf9ff => self.transfer(pc, a, b),
+                    0xec00..=0xefff | 0xfc00..=0xffff => self.float(pc, a, b),
+                    _ => self.wide(pc, a, b),
                 }
+            };
+            if let Err(e) = result {
+                self.r[15] = pc;
+                return Err(e);
             }
-            if it != 0 {
-                self.it = if it & 7 == 0 {
-                    0
-                } else {
-                    (it & 0xe0) | ((it << 1) & 31)
-                };
-            }
+        }
+        if it != 0 {
+            self.it = if it & 7 == 0 {
+                0
+            } else {
+                (it & 0xe0) | ((it << 1) & 31)
+            };
         }
         Ok(())
     }

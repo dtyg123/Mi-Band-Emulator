@@ -23,6 +23,10 @@ pub(super) struct Bus {
     pub regs: RefCell<[u32; 53]>,
     pub stop: Cell<bool>,
     pages: Box<[Cell<*mut u8>]>,
+    // NOR aliases share one backing allocation. Epochs are tracked per
+    // physical page so a write does not invalidate unrelated translations.
+    flash: Cell<(usize, usize)>,
+    flash_epochs: RefCell<Option<Box<[Cell<u64>]>>>,
     owned: RefCell<Vec<Box<[u8]>>>,
     devices: RefCell<HashMap<u32, Device>>,
 }
@@ -33,6 +37,8 @@ impl Bus {
             regs: RefCell::new([0; 53]),
             stop: Cell::new(false),
             pages: vec![Cell::new(ptr::null_mut()); 1 << 20].into_boxed_slice(),
+            flash: Cell::new((0, 0)),
+            flash_epochs: Default::default(),
             owned: Default::default(),
             devices: Default::default(),
         }
@@ -40,6 +46,57 @@ impl Bus {
     #[inline(always)]
     fn page(&self, addr: u32) -> *mut u8 {
         self.pages[(addr >> 12) as usize].get()
+    }
+    pub(super) fn code_word(&self, pc: u32) -> Option<u32> {
+        let page = self.page(pc);
+        if page.is_null() || pc & 1 != 0 {
+            return None;
+        }
+        let offset = pc as usize & (PAGE - 1);
+        // SAFETY: an aligned halfword always fits; only read four bytes if
+        // both halves are in this mapping. No reference survives a callback.
+        unsafe {
+            let p = page.add(offset);
+            if offset == PAGE - 2 {
+                let a = u16::from_le(p.cast::<u16>().read_unaligned());
+                return (a < 0xe800).then_some(a as u32);
+            }
+            let pair = u32::from_le(p.cast::<u32>().read_unaligned());
+            let a = pair & 0xffff;
+            Some(if a < 0xe800 { a } else { pair.rotate_left(16) })
+        }
+    }
+    pub(super) fn code_epoch(&self, pc: u32) -> u64 {
+        let page = self.page(pc);
+        let (base, len) = self.flash.get();
+        let offset = (page as usize).wrapping_sub(base);
+        if offset >= len {
+            return 0;
+        }
+        self.flash_epochs
+            .borrow()
+            .as_ref()
+            .map_or(0, |epochs| epochs[offset / PAGE].get())
+    }
+    #[inline]
+    fn writing(&self, page: *mut u8) {
+        let (base, len) = self.flash.get();
+        let offset = (page as usize).wrapping_sub(base);
+        if offset < len {
+            if let Some(epoch) = self
+                .flash_epochs
+                .borrow()
+                .as_ref()
+                .and_then(|epochs| epochs.get(offset / PAGE))
+            {
+                epoch.set(
+                    epoch
+                        .get()
+                        .checked_add(1)
+                        .expect("NOR page write counter exhausted"),
+                );
+            }
+        }
     }
     // The debugger and board use byte slices, including across page boundaries.
     // Host accesses must not recursively fire guest watchpoints.
@@ -68,6 +125,7 @@ impl Bus {
             unsafe {
                 if !base.is_null() {
                     if write {
+                        self.writing(base);
                         ptr::copy(buf, base.add(off), n)
                     } else {
                         ptr::copy(base.add(off), buf, n)
@@ -111,6 +169,23 @@ impl Bus {
 }
 
 impl Cpu {
+    /// Map one firmware image through its board aliases. The caller keeps the
+    /// allocation pinned and routes all subsequent writes through this bus.
+    pub unsafe fn map_flash(&mut self, windows: &[u64], flash: &mut [u8]) {
+        assert_eq!(flash.len() % PAGE, 0);
+        assert_eq!(self.bus.flash.get().1, 0);
+        let data = flash.as_mut_ptr();
+        self.bus.flash.set((data as usize, flash.len()));
+        self.bus.flash_epochs.replace(Some(
+            (0..flash.len() / PAGE)
+                .map(|_| Cell::new(1))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ));
+        for &base in windows {
+            self.mem_map_ptr(base, flash.len() as u64, data.cast());
+        }
+    }
     pub fn mem_map(&mut self, addr: u64, size: u64) {
         let mut buf = vec![0; size as usize].into_boxed_slice();
         unsafe { self.mem_map_ptr(addr, size, buf.as_mut_ptr().cast()) };
@@ -122,6 +197,7 @@ impl Cpu {
         assert_eq!((addr | size) & 4095, 0);
         assert!(addr.saturating_add(size) <= 1 << 32);
         assert!(!data.is_null());
+        self.blocks.invalidate();
         for delta in (0..size as usize).step_by(PAGE) {
             let slot = &self.bus.pages[(addr as usize + delta) >> 12];
             assert!(slot.get().is_null());
@@ -132,6 +208,7 @@ impl Cpu {
         assert_eq!(addr & 4095, 0);
         assert_eq!(size, 4096);
         self.bus.pages[addr as usize >> 12].set(ptr::null_mut());
+        self.blocks.invalidate();
     }
     pub fn mmio_map(
         &mut self,
