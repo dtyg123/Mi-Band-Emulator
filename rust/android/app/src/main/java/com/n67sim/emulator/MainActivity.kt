@@ -2,7 +2,9 @@ package com.n67sim.emulator
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.net.Uri
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -19,9 +21,10 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,10 +44,22 @@ class MainActivity : Activity() {
         const val SCREEN_H = 480
         const val FRAME_BYTES = SCREEN_W * SCREEN_H * 3
         private val sessionLock = Mutex()
+        private val importLock = Mutex()
+        private const val PICK_SYSTEM = 67
+        private const val IMPORT_PREFIX = "n67-import-"
+        private const val IMPORT_MARKER = ".n67-generated-v1"
+        private val nandCache = Regex("""\.n67sim-nand-\d+-\d+\.bin""")
     }
 
     private lateinit var screenView: ScreenView
     private lateinit var statusText: TextView
+    private lateinit var systemButton: Button
+    private val systemPrefs by lazy { getSharedPreferences("firmware", MODE_PRIVATE) }
+    private val systems get() = File(noBackupFilesDir, "systems")
+    private enum class SwitchMode { INSTALL_BASE, USE_ALTERNATE, RESTORE }
+    private data class SystemSwitch(val root: File, val mode: SwitchMode)
+    private var requestedSystem: SystemSwitch? = null
+    private var importing = false
     private data class Touch(val x: Int, val y: Int, val code: Int)
     private val touches = ConcurrentLinkedQueue<Touch>()
     private data class CompanionChange(
@@ -65,7 +80,6 @@ class MainActivity : Activity() {
     private var poweredOff = false
     private val powerRequests = Channel<Int>(Channel.CONFLATED)
     private val visible = MutableStateFlow(false)
-    private var engineJob: Job? = null
     private val engineScope = CoroutineScope(Dispatchers.Default)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -93,21 +107,80 @@ class MainActivity : Activity() {
                 powerRequests.trySend(NativeBridge.RUNNING)
             } else if (ready) showCompanion()
         }
-        column.addView(statusText)
+        val controls = LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
+        controls.addView(statusText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        systemButton = Button(this).apply {
+            text = "系统 .bin"
+            isAllCaps = false
+            isEnabled = false
+            setOnClickListener {
+                if (requestedSystem == null) showSystems() else {
+                    requestedSystem = null
+                    engineScope.cancel()
+                    recreate()
+                }
+            }
+        }
+        controls.addView(systemButton)
+        column.addView(controls)
 
         setContentView(root)
 
-        engineJob = engineScope.launch {
+        val request = lastNonConfigurationInstance as? SystemSwitch
+        requestedSystem = request
+        engineScope.launch {
+            var switching = request != null
             try {
                 sessionLock.withLock {
-                    postUi { statusText.text = "正在解压固件资源…" }
-                    val rootDir = extractAssets()
-                    postUi { statusText.text = "正在启动仿真…" }
-                    ensureActive()
-                    val handle = NativeBridge.nativeStart(rootDir.absolutePath)
-                    check(handle != 0L) { "引擎初始化失败" }
+                    postUi { statusText.text = "正在检查系统…" }
+                    val handle = importLock.withLock {
+                        ensureActive()
+                        cleanUnusedSystems(requestedSystem?.root)
+                        val rootDir = request?.root ?: activeSystem()
+                        if (rootDir == null) {
+                            postUi {
+                                if (importing || requestedSystem != null) return@postUi
+                                statusText.text = "请导入 N67CN 3.1.175 完整系统 .bin"
+                                systemButton.isEnabled = true
+                                if (savedInstanceState == null && !isFinishing) showSystems()
+                            }
+                            return@launch
+                        }
+                        check(hasSystem(rootDir)) { "系统资源不完整，请重新导入或恢复默认系统" }
+                        postUi {
+                            statusText.text = "正在启动仿真…"
+                            if (request != null) {
+                                systemButton.text = "取消切换"
+                                systemButton.isEnabled = true
+                            }
+                        }
+                        ensureActive()
+                        NativeBridge.nativeStart(rootDir.absolutePath).also {
+                            check(it != 0L) { "引擎初始化失败" }
+                        }
+                    }
                     try {
-                        engineLoop(this, handle)
+                        if (request == null) postUi {
+                            if (!importing && requestedSystem == null) systemButton.isEnabled = true
+                        }
+                        // nativeStart only runs the first CPU slice. A later step can
+                        // still fail before the guest has produced a usable frame.
+                        engineLoop(this, handle) {
+                            if (request != null) {
+                                postUi { systemButton.isEnabled = false }
+                                importLock.withLock {
+                                    ensureActive()
+                                    saveSystem(request)
+                                    switching = false
+                                    cleanUnusedSystems(request.root)
+                                }
+                                postUi {
+                                    requestedSystem = null
+                                    systemButton.text = "系统 .bin"
+                                    systemButton.isEnabled = true
+                                }
+                            }
+                        }
                     } finally {
                         NativeBridge.nativeClose(handle)
                     }
@@ -115,11 +188,210 @@ class MainActivity : Activity() {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 // Normal shutdown on destroy.
             } catch (e: Throwable) {
+                if (switching) {
+                    postUi {
+                        requestedSystem = null
+                        Toast.makeText(this@MainActivity, "切换失败：${e.message}", Toast.LENGTH_LONG).show()
+                        recreate()
+                    }
+                    return@launch
+                }
                 postUi {
                     statusText.text = (if (ready) "引擎错误：" else "启动失败：") + e.message
+                    if (!importing && requestedSystem == null) systemButton.isEnabled = true
                     ready = false
                     companionDialog?.dismiss()
                 }
+            }
+        }
+    }
+
+    // Carry the request across further configuration changes until the first
+    // frame. Process death before confirmation falls back to the saved choice.
+    override fun onRetainNonConfigurationInstance(): Any? = requestedSystem
+
+    private fun switchSystem(request: SystemSwitch) {
+        requestedSystem = request
+        systemButton.isEnabled = false
+        recreate()
+    }
+
+    private fun saveSystem(request: SystemSwitch) {
+        val oldBase = systemPrefs.getString("base", null)
+        val oldSelected = systemPrefs.getString("selected", null)
+        val edit = systemPrefs.edit()
+        when (request.mode) {
+            SwitchMode.INSTALL_BASE -> edit.putString("base", request.root.name).remove("selected")
+            SwitchMode.USE_ALTERNATE -> edit.putString("selected", request.root.name)
+            SwitchMode.RESTORE -> edit.remove("selected")
+        }
+        // Never retire the old directory before the replacement is durable.
+        if (!edit.commit()) {
+            // SharedPreferences can update its in-memory map even on a failed write.
+            systemPrefs.edit().putString("base", oldBase).putString("selected", oldSelected).commit()
+            error("无法保存系统选择，请检查可用空间")
+        }
+    }
+
+    private fun showSystems() {
+        val base = defaultSystem()
+        val imported = systemPrefs.contains("selected")
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(when {
+                base == null -> "导入基础系统"
+                imported -> "当前系统：备用"
+                else -> "当前系统：默认"
+            })
+            .setMessage(if (base == null) {
+                "请选择你有权使用的 N67CN 3.1.175 完整系统 .bin。首次导入成功后将用作默认系统。"
+            } else {
+                "请选择与 N67CN 3.1.175 兼容的完整系统 .bin。切换成功后会重启手环，当前临时数据将清空。"
+            })
+            .setPositiveButton("导入系统 .bin") { _, _ ->
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                try {
+                    startActivityForResult(intent, PICK_SYSTEM)
+                } catch (_: android.content.ActivityNotFoundException) {
+                    Toast.makeText(this, "未找到系统文件选择器", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("取消", null)
+        if (imported && base != null) dialog.setNeutralButton("恢复默认") { _, _ ->
+            switchSystem(SystemSwitch(base, SwitchMode.RESTORE))
+        }
+        dialog.show()
+    }
+
+    @Deprecated("Framework Activity uses onActivityResult for the document picker")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PICK_SYSTEM || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        if (importing || requestedSystem != null) return
+        importing = true
+        systemButton.isEnabled = false
+        systemButton.text = "校验中…"
+        engineScope.launch(Dispatchers.IO) {
+            try {
+                importLock.withLock {
+                    val request = importSystem(uri)
+                    postUi { switchSystem(request) }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                postUi {
+                    importing = false
+                    systemButton.isEnabled = true
+                    systemButton.text = "系统 .bin"
+                    Toast.makeText(this@MainActivity, "导入失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private suspend fun importSystem(uri: Uri): SystemSwitch {
+        val base = defaultSystem()
+        val file = File.createTempFile("system-", ".bin", cacheDir)
+        try {
+            checkNotNull(contentResolver.openInputStream(uri)) { "无法读取文件" }.use { input ->
+                file.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        check(total <= 128L * 1024 * 1024) { "系统文件过大" }
+                        output.write(buffer, 0, count)
+                    }
+                }
+            }
+            val dest = prepareSystem { guest ->
+                NativeBridge.nativeImportSystem(
+                    file.absolutePath, guest.absolutePath, base?.resolve("guest")?.absolutePath.orEmpty()
+                )
+            }
+            return SystemSwitch(dest, if (base == null) SwitchMode.INSTALL_BASE else SwitchMode.USE_ALTERNATE)
+        } finally {
+            file.delete()
+        }
+    }
+
+    private fun hasSystem(root: File) =
+        root.resolve("guest/data/ota/app/vela_ap.bin").isFile &&
+            root.resolve("guest/system/font/MiSans-Medium.ttf").isFile
+
+    private fun defaultSystem(): File? {
+        systemPrefs.getString("base", null)?.let { id ->
+            File(systems, id).takeIf(::hasSystem)?.let { return it }
+        }
+        // Preserve a completed extraction from older APKs across upgrades.
+        return File(noBackupFilesDir, "runtime").takeIf { it.resolve(".complete").isFile && hasSystem(it) }
+    }
+
+    private fun activeSystem(): File? {
+        systemPrefs.getString("selected", null)?.let { return File(systems, it) }
+        defaultSystem()?.let { return it }
+        if (assets.list("")?.contains("guest") != true) return null
+        val root = prepareSystem { copyAssetDir("guest", it) }
+        saveSystem(SystemSwitch(root, SwitchMode.INSTALL_BASE))
+        return root
+    }
+
+    private fun prepareSystem(populate: (File) -> Unit): File {
+        val root = File(systems.canonicalFile, IMPORT_PREFIX + java.util.UUID.randomUUID())
+        check(root.mkdirs()) { "无法创建系统目录" }
+        try {
+            val marker = root.resolve(IMPORT_MARKER)
+            marker.writeText("staging")
+            populate(root.resolve("guest"))
+            check(hasSystem(root)) { "系统包缺少 AP 或字体资源" }
+            marker.writeText(systemInventory(root))
+            return root
+        } catch (e: Throwable) {
+            root.deleteRecursively()
+            throw e
+        }
+    }
+
+    // Only the original extraction is disposable. Additional files (including
+    // saves), changed files, unreadable subtrees and directory links veto removal.
+    private fun systemInventory(root: File): String = root.walkTopDown()
+        .onEnter { check(it.canonicalFile == it) { "系统目录包含链接" }; true }
+        .onFail { _, error -> throw error }
+        .filterNot { it == root || (it.parentFile == root && it.isFile &&
+            (it.name == IMPORT_MARKER || nandCache.matches(it.name))) }
+        .map {
+            val attributes = if (it.isDirectory) "dir" else "${it.length()}:${it.lastModified()}"
+            "$attributes:${it.relativeTo(root).path}"
+        }
+        .sorted().joinToString("\n")
+
+    // Called under both locks. No older native handle can still own a NAND
+    // cache here. Never sweep legacy UUID folders or the extracted runtime.
+    private fun cleanUnusedSystems(inFlight: File?) {
+        val keep = setOf(systemPrefs.getString("base", null), systemPrefs.getString("selected", null), inFlight?.name)
+        for (dir in systems.listFiles().orEmpty()) {
+            if (!dir.name.startsWith(IMPORT_PREFIX) || dir.name in keep) continue
+            try {
+                val root = File(systems.canonicalFile, dir.name)
+                val marker = root.resolve(IMPORT_MARKER)
+                if (root.canonicalFile != root || !marker.isFile || marker.canonicalFile != marker) continue
+                val original = marker.readText()
+                val inventory = systemInventory(root)
+                if (original == "staging") {
+                    // Interrupted extraction, never opened by the engine.
+                    val entries = root.listFiles() ?: continue
+                    if (entries.any { it != marker && it.name != "guest" && !it.name.startsWith(".guest-import-") }) continue
+                } else if (original.isEmpty() || inventory != original) continue
+                root.deleteRecursively()
+            } catch (e: Exception) {
+                Log.w("N67System", "保留无法确认内容的系统目录：${dir.name}", e)
             }
         }
     }
@@ -247,7 +519,8 @@ class MainActivity : Activity() {
         withContext(Dispatchers.Main.immediate) { action() }
     }
 
-    private suspend fun engineLoop(scope: CoroutineScope, handle: Long) {
+    private suspend fun engineLoop(scope: CoroutineScope, handle: Long, onFirstFrame: suspend () -> Unit) {
+        var waitingForFrame = true
         var nextFrame = 0L
         var dragging = false
         var fastUntil = 0L
@@ -320,6 +593,10 @@ class MainActivity : Activity() {
                 if (frame != null && frame.size == FRAME_BYTES) {
                     // postUi waits for setPixels before the next buffer reuse.
                     val pixels = screenView.toArgb(frame)
+                    if (waitingForFrame && state == NativeBridge.RUNNING) {
+                        onFirstFrame()
+                        waitingForFrame = false
+                    }
                     postUi {
                         if (!ready && state == NativeBridge.RUNNING) {
                             updateCompanionStatus()
@@ -330,29 +607,6 @@ class MainActivity : Activity() {
                 }
             }
         }
-    }
-
-    /**
-     * Extracts the bundled guest assets and the prebuilt Unicorn engine into
-     * the app's private storage. Returns the directory that contains `guest/`
-     * (the root that nativeStart expects).
-     */
-    private fun extractAssets(): File {
-        val rootDir = File(noBackupFilesDir, "runtime")
-        val marker = File(rootDir, ".complete")
-        val version = File(applicationInfo.sourceDir).lastModified().toString()
-        val unicorn = File(rootDir, "libunicorn.so")
-        if (marker.isFile && marker.readText() == version && unicorn.isFile &&
-            File(rootDir, "guest/data/ota/app/vela_ap.bin").isFile &&
-            File(rootDir, "guest/system/font/MiSans-Medium.ttf").isFile) return rootDir
-
-        check(rootDir.deleteRecursively()) { "无法清理旧资源" }
-        copyAssetDir("guest", File(rootDir, "guest"))
-        assets.open("libunicorn.so").use { input ->
-            FileOutputStream(unicorn).use { output -> input.copyTo(output) }
-        }
-        marker.writeText(version)
-        return rootDir
     }
 
     private fun copyAssetDir(assetPath: String, target: File) {
@@ -399,7 +653,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        engineJob?.cancel()
+        engineScope.cancel()
     }
 
     /** Renders the tightly packed BGR framebuffer as an ARGB bitmap. */

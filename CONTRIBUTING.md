@@ -52,18 +52,12 @@ Android 构建结束后应以脚本输出的实际 APK 路径为准。Release �
 
 `.github/workflows/release.yml` 使用同一份矩阵检查和构建 Windows x64、Linux x64、macOS ARM64 和 Android ARM64。四个平台均执行 `cargo check --locked`，桌面端额外运行 Release 模式测试，Linux 还会检查构建脚本语法。任一检查失败，所有平台都跳过发行构建和发布。
 
-Android 原生库的检查无需私有资源。构建 APK 需要维护者在仓库 Secrets 中配置有权使用的资源地址：
-
-- `N67_ANDROID_GUEST_URL`：受限 `guest` 资源压缩包地址；
-- `N67_ANDROID_UNICORN_URL`：Android ARM64 `libunicorn.so` 地址。
-
-Pull Request 或缺少任一 Secret 时，云端只构建 Android Rust 原生库，跳过 APK。不得把资源地址、访问令牌或资源文件写入仓库。APK 会包含固件和 Unicorn；默认只验证打包，只有维护者确认再分发许可并设置仓库变量 `N67_PUBLISH_APK=true` 后才上传 APK。
+每个平台通过 Actions Artifacts 提供一个文件：Windows ZIP、Linux 和 macOS 的 tar.gz、Android APK。上传时保留原文件格式。普通构建使用临时密钥签署 APK，首次启动由使用者导入自己的系统包。CI 不需要私有运行资源或下载地址。仅推送 `v*` 标签时发布正式 Release，其中 APK 仍需维护者签名。
 
 ## 4. 代码和资源要求
 
 - Rust 代码遵循仓库现有模块边界，优先复用共享核心，避免为单个平台复制业务逻辑。
-- 涉及动态库加载时，必须同时考虑 Windows、Linux 和 macOS 的库文件命名与查找路径。
-- Unicorn 保持独立动态加载，不把它改为静态链接，也不把本机绝对路径写进源码或构建脚本。
+- CPU 指令解释、访存和回调共用 `rust/core/src/cpu.rs` 和 `cpu/` 下的 Rust 实现。修改指令行为时请补充相应的边界测试，避免引入外部 CPU 引擎或本机绝对路径。
 - 固件、`guest/`、桌面运行库、Android 运行库和存档属于本地或受限资源，除非维护者明确授权，不得加入提交或公开发布包。
 - 新增第三方依赖时说明用途、版本和许可证，并更新 `THIRD_PARTY.md`（如适用）。
 

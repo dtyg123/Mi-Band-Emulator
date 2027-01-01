@@ -152,13 +152,13 @@ impl Installer {
     }
 }
 
-pub(super) fn configure(uc: &mut Unicorn, ud: *mut c_void) {
+pub(super) fn configure(uc: &mut Cpu, ud: *mut c_void) {
     for site in [APP_READY, FACE_READY, APP_RESULT, FACE_RESULT] {
         add_code(uc, reply_hook, ud, site);
     }
 }
 
-unsafe extern "C" fn reply_hook(_: UcHandle, address: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn reply_hook(_: CpuHandle, address: u64, _: u32, data: *mut c_void) {
     let s = &mut *data.cast::<EngineState>();
     let Some(job) = s.installer.job.as_ref() else { return };
     let ptr = s.ops.reg_read(reg::R0);

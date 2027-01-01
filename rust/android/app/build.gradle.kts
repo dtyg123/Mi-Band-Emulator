@@ -2,26 +2,33 @@ plugins {
     id("com.android.application")
 }
 
-// Keep local firmware and libraries out of the Android source tree. Sync also
-// removes stale entries when a different guest tree is used for a later build.
+// Only an explicit command-line opt-in may bundle a local firmware tree.
+val includeGuest = gradle.startParameter.projectProperties["includeGuest"] == "true"
 val rustDir = rootDir.parentFile
 val guest = rustDir.parentFile.resolve("guest")
-val unicorn = rustDir.resolve("vendor/arm64-v8a/libunicorn.so")
 val cargoTarget = rustDir.resolve(providers.environmentVariable("CARGO_TARGET_DIR").getOrElse("target"))
 val bridge = cargoTarget.resolve("aarch64-linux-android/release/libn67_android.so")
 val staged = layout.buildDirectory.dir("generated/n67").get().asFile
-val runtimeFiles = listOf(guest.resolve("data/ota/app/vela_ap.bin"),
-    guest.resolve("system/font/MiSans-Medium.ttf"), unicorn, bridge)
 val checkRuntime by tasks.registering {
     doLast {
-        runtimeFiles.forEach { require(it.isFile) { "Missing runtime file: $it. See README.md." } }
+        require(bridge.isFile) { "Missing Rust JNI library: $bridge" }
+        if (includeGuest) {
+            for (path in listOf("data/ota/app/vela_ap.bin", "system/font/MiSans-Medium.ttf")) {
+                require(guest.resolve(path).isFile) { "Missing guest file: $path" }
+            }
+        }
     }
 }
 val stageRuntime by tasks.registering(Sync::class) {
     dependsOn(checkRuntime)
-    from(guest) { into("assets/guest") }
-    from(unicorn) { into("assets") }
+    // Remove stale files even if the inputs are unchanged.
+    outputs.upToDateWhen { false }
     from(bridge) { into("jniLibs/arm64-v8a") }
+    if (includeGuest) from(guest) {
+        include("data/ota/**", "data_seed/**", "system/**")
+        exclude("**/*.so")
+        into("assets/guest")
+    }
     into(staged)
 }
 tasks.named("preBuild") { dependsOn(stageRuntime) }
@@ -30,9 +37,15 @@ android {
     namespace = "com.n67sim.emulator"
     compileSdk = 37
 
-    sourceSets.getByName("main") {
-        assets.directories.add(staged.resolve("assets").absolutePath)
-        jniLibs.directories.add(staged.resolve("jniLibs").absolutePath)
+    // Ignore old source-tree copies, including debug/release overlays.
+    sourceSets.configureEach {
+        assets.directories.clear()
+        jniLibs.directories.clear()
+        resources.directories.clear()
+        if (name == "main") {
+            if (includeGuest) assets.directories.add(staged.resolve("assets").absolutePath)
+            jniLibs.directories.add(staged.resolve("jniLibs").absolutePath)
+        }
     }
 
     defaultConfig {

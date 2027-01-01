@@ -7,7 +7,7 @@ fn three_boards() -> (Workspace, Vec<mpsc::Receiver<GuiEvent>>) {
     ws.next_id += 1;
     let mut app = SimulatorApp::new(hub, false);
     app.in_session = true;
-    ws.tabs.push(Tab { app, panel: Default::default(), worker: None, failure: None });
+    ws.tabs.push(Tab { project: test_project(), import: Default::default(), app, panel: Default::default(), worker: None, failure: None });
     rx.push(events);
     (ws, rx)
 }

@@ -6,6 +6,7 @@ use n67_core::import::Image;
 use std::{collections::VecDeque, env, thread::{self, JoinHandle}};
 
 mod shortcuts;
+mod system;
 mod tab_bar;
 
 const BAR: f32 = 46.;
@@ -18,7 +19,7 @@ pub(crate) fn run_gui(project: Project, image: Image, log: LogBuffer) -> eframe:
     let title = format!("{} · 手环模拟器", project.model);
     let options = NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_drag_and_drop(project.model != "P67CN")
+            .with_drag_and_drop(true)
             .with_inner_size([DEFAULT_WINDOW_W + TOOLBAR_W, DEFAULT_WINDOW_H + BAR])
             .with_min_inner_size([TOOLBAR_W + 240., 360. + 145. + BAR])
             .with_resizable(true),
@@ -34,7 +35,7 @@ pub(crate) fn run_gui(project: Project, image: Image, log: LogBuffer) -> eframe:
             .and_then(|v| v.parse().ok())
             .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
         Ok(Box::new(Workspace {
-            project, tabs: vec![first], active: 0, next_id: 2,
+            tabs: vec![first], active: 0, next_id: 2,
             strip: Default::default(), close_queue: VecDeque::new(),
             show_log: false, exiting: false, deadline,
         }))
@@ -42,6 +43,8 @@ pub(crate) fn run_gui(project: Project, image: Image, log: LogBuffer) -> eframe:
 }
 
 struct Tab {
+    project: Project,
+    import: system::Import,
     app: SimulatorApp,
     panel: LogPanel,
     worker: Option<JoinHandle<Result<(), String>>>,
@@ -63,17 +66,17 @@ impl Tab {
             app.picker = Some(picker);
             Some(requests)
         };
-        let project = project.clone();
+        let worker_project = project.clone();
         hub.log.push(false, &format!("手环 {id} · {}", project.model));
         let worker = thread::Builder::new().name(format!("band-{id}")).spawn(move || {
             crate::logged(&hub.log, || {
-                let result = crate::run_sessions(project, &hub, events, image, requests);
+                let result = crate::run_sessions(worker_project, &hub, events, image, requests);
                 if let Err(err) = &result { eprintln!("模拟器引擎错误: {err}"); }
                 hub.request_repaint();
                 result
             })
         })?;
-        Ok(Self { app, worker: Some(worker), panel: Default::default(), failure: None })
+        Ok(Self { project: project.clone(), import: Default::default(), app, worker: Some(worker), panel: Default::default(), failure: None })
     }
 
     fn pending(&self) -> bool {
@@ -120,7 +123,6 @@ impl Drop for Tab {
 }
 
 struct Workspace {
-    project: Project,
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -144,6 +146,7 @@ impl Workspace {
         old.handle_pointer(PointerAction::Gone, Pos2::ZERO, Rect::NOTHING);
         ctx.memory_mut(|m| m.stop_text_input());
         self.active = index;
+        ctx.send_viewport_cmd(ViewportCommand::Title(format!("{} · 手环模拟器", self.tabs[index].project.model)));
         self.strip.reveal = true;
         let app = &mut self.tabs[index].app;
         app.hub.visible.store(true, Ordering::Relaxed);
@@ -168,7 +171,7 @@ impl Workspace {
                 self.strip.reveal = true;
             }
             Action::Add => {
-                match Tab::spawn(&self.project, self.next_id, None, Default::default(), ctx) {
+                match Tab::spawn(&self.tabs[self.active].project, self.next_id, None, Default::default(), ctx) {
                     Ok(tab) => {
                         self.next_id += 1;
                         self.tabs.push(tab);
@@ -286,6 +289,12 @@ impl App for Workspace {
             return;
         }
         if tab.failure.is_some() { return; }
+        if tab.can_import() && !input.dropped_files.is_empty() {
+            tab.drop_system(&input.dropped_files);
+            input.dropped_files.clear();
+            ctx.request_repaint();
+            return;
+        }
         let bar_click = |e: &egui::Event| matches!(e,
             egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, .. } if pos.y < BAR);
         if input.events.iter().any(bar_click) {
@@ -344,6 +353,7 @@ impl App for Workspace {
                 ui.label("可查看运行日志，或点击上方“＋”新建手环。");
             });
         } else {
+            if !self.exiting && tab.can_import() && tab.system_bar(&mut content) { return; }
             let closing = tab.app.closing;
             tab.app.ui(&mut content, frame);
             if closing && !tab.app.closing {
@@ -361,13 +371,17 @@ mod tests {
 
     mod navigation;
 
-    fn context() -> Context {
+    pub(super) fn context() -> Context {
         let ctx = Context::default();
         crate::companion::install_test_font(&ctx);
         ctx
     }
 
-    fn boards() -> (Workspace, Vec<mpsc::Receiver<GuiEvent>>) {
+    fn test_project() -> Project {
+        Project { root: ".".into(), source: None, startup: Default::default(), model: "N67CN", id: (0, 0), files: None }
+    }
+
+    pub(super) fn boards() -> (Workspace, Vec<mpsc::Receiver<GuiEvent>>) {
         let mut receivers = Vec::new();
         let tabs = (1..=2).map(|id| {
             let (mut hub, rx) = GuiHub::new();
@@ -375,17 +389,14 @@ mod tests {
             hub.id = id;
             let mut app = SimulatorApp::new(hub, false);
             app.in_session = true;
-            Tab { app, panel: Default::default(), worker: None, failure: None }
+            Tab { project: test_project(), import: Default::default(), app, panel: Default::default(), worker: None, failure: None }
         }).collect();
-        let project = Project {
-            root: ".".into(), source: None, startup: Default::default(), model: "N67CN", id: (0, 0),
-        };
-        (Workspace { project, tabs, active: 0, next_id: 3,
+        (Workspace { tabs, active: 0, next_id: 3,
             strip: Default::default(), close_queue: VecDeque::new(),
             show_log: false, exiting: false, deadline: None }, receivers)
     }
 
-    fn render(app: &mut Workspace, ctx: &Context, input: Vec<Event>) {
+    pub(super) fn render(app: &mut Workspace, ctx: &Context, input: Vec<Event>) {
         let mut raw = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 646.))),
             events: input, ..Default::default()

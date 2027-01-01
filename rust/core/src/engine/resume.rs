@@ -1,5 +1,5 @@
 //! Windows, N67CN 3.1.175 only. The firmware still builds and draws its own UI.
-use super::{add_code, reg, track_fb_writes, CompanionLink, Engine, EngineState, UcHandle};
+use super::{add_code, reg, track_fb_writes, CompanionLink, Engine, EngineState, CpuHandle};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -19,12 +19,12 @@ impl Engine {
             || start.elapsed() >= Duration::from_secs(12)
         {
             self.state.resume_start = None;
-            track_fb_writes(&mut self.unicorn, ud);
+            track_fb_writes(&mut self.cpu, ud);
             return;
         }
         if self.state.steps == 0 {
-            add_code(&mut self.unicorn, clear_psram, ud, CLEAR_BSS);
-            add_code(&mut self.unicorn, clear_psram, ud, CLEAR_HEAP);
+            add_code(&mut self.cpu, clear_psram, ud, CLEAR_BSS);
+            add_code(&mut self.cpu, clear_psram, ud, CLEAR_HEAP);
         }
         // Leaving the startup page before the link and activity topics are
         // consumed sends a paired save back to the setup wizard.
@@ -68,7 +68,7 @@ fn clear_range(pc: u64, start: u64, end: u64, value: u64) -> Option<std::ops::Ra
     }
 }
 
-unsafe extern "C" fn clear_psram(_: UcHandle, pc: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn clear_psram(_: CpuHandle, pc: u64, _: u32, data: *mut c_void) {
     let s = &mut *data.cast::<EngineState>();
     let end = s.ops.reg_read(reg::R2);
     if let Some(range) = clear_range(pc, s.ops.reg_read(reg::R3), end, s.ops.reg_read(reg::R1)) {

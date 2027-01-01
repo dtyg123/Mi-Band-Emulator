@@ -31,20 +31,17 @@ impl Engine {
         eprintln!("[power] request {action:?}");
     }
 
-    // Only run after emu_start has unwound. Close the old mappings before
+    // Only run after the CPU slice returns. Drop the old mappings before
     // clearing any of their backing buffers. Keep the same imported NOR and
     // the open NAND/ROMFS file, including session writes and erased blocks.
     pub(super) fn reset_board(&mut self) -> Result<(), String> {
-        let mut cpu = self.unicorn.fresh();
-        cpu.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M33);
-        self.unicorn.close();
-        self.unicorn = cpu;
+        self.cpu = Cpu::new();
         let old = &mut *self.state;
         old.bt.fill(0);
         old.psram.fill(0);
         old.ram.fill(0);
         let mut next = EngineState::new(
-            self.unicorn.ops(),
+            self.cpu.ops(),
             std::mem::take(&mut old.nor),
             std::mem::take(&mut old.bt),
             std::mem::take(&mut old.psram),
@@ -74,7 +71,7 @@ impl Engine {
     }
 }
 
-pub(super) fn configure(uc: &mut Unicorn, ud: *mut c_void, base: u64) {
+pub(super) fn configure(uc: &mut Cpu, ud: *mut c_void, base: u64) {
     must_write(uc, SETUP_RETURN, &0x4770u16.to_le_bytes());
     must_write(uc, PANEL_TAG, b"n67sim\0");
     add_code(uc, setup_page_hook, ud, SETUP_RETURN);
@@ -134,7 +131,7 @@ fn terminal_command(command: &[u8]) -> Option<PowerState> {
 
 // NuttX system() is reached after MiWear's display, service and property
 // cleanup. Leave unrelated shell commands and recovery modes to the guest.
-unsafe extern "C" fn system_command(_: UcHandle, _: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn system_command(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
     let s = &mut *data.cast::<EngineState>();
     let cmd = s.read_c_string(s.ops.reg_read(reg::R0), 16);
     if let Some(state) = terminal_command(&cmd) {

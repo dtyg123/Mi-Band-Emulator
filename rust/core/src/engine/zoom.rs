@@ -3,14 +3,14 @@
 //! resample its current tile, leaving other formats and transforms to LVGL.
 use super::*;
 
-pub(super) fn configure(uc: &mut Unicorn, ud: *mut c_void) {
+pub(super) fn configure(uc: &mut Cpu, ud: *mut c_void) {
     add_code(uc, transform, ud, 0xc24a9e4);
 }
 
 const PITCH: usize = FRAME_WIDTH * 4;
 const IMAGE_BYTES: usize = PITCH * FRAME_HEIGHT;
 
-unsafe extern "C" fn transform(_: UcHandle, _: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn transform(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
     let s = &mut *data.cast::<EngineState>();
     let lr = s.ops.reg_read(reg::LR);
     if lr != 0xc24f49d || s.ops.reg_read(reg::R3) != FRAME_WIDTH as u64 {

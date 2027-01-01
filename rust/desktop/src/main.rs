@@ -36,6 +36,8 @@ struct Project {
     startup: PathBuf,
     model: &'static str,
     id: (u64, u32),
+    // The startup animation and subsequent boots still need the extracted system.
+    files: Option<std::sync::Arc<import::Session>>,
 }
 
 fn logged<R>(log: &LogBuffer, run: impl FnOnce() -> R) -> R {
@@ -60,6 +62,7 @@ fn startup_error(code: i32, message: String) -> ! {
 
 fn main() {
     let root = find_project_root()
+        .or_else(|| env::current_exe().ok()?.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let root = root.canonicalize().unwrap_or(root);
     let log = LogBuffer::default();
@@ -67,19 +70,16 @@ fn main() {
         .nth(1)
         .map(PathBuf::from)
         .filter(|p| !p.is_dir());
-    let source = selected.or_else(|| env::var_os("N67_AP").map(PathBuf::from));
-    let (image, _session) = logged(&log, || {
-        ensure_guest(&root).unwrap_or_else(|err| startup_error(1, format!("固件准备失败: {err}")));
-        prepare_image(&root, source.as_deref())
+    let mut source = selected.or_else(|| env::var_os("N67_AP").map(PathBuf::from));
+    let (project, image) = logged(&log, || {
+        match ensure_guest(&root, &mut source) {
+            Ok(true) => (),
+            Ok(false) => std::process::exit(0),
+            Err(err) => startup_error(1, format!("固件准备失败：{err}")),
+        }
+        Project::load(root, source, env::var_os("N67_SKIP_LAYOUT").is_some())
             .unwrap_or_else(|err| startup_error(2, format!("导入失败：{err}")))
     });
-    let p67 = image.resource.is_some();
-    let project = Project {
-        root, source,
-        startup: if p67 { PathBuf::new() } else { image.system.join("image/startup") },
-        model: if p67 { "P67CN" } else { "N67CN" },
-        id: Engine::firmware_id(image.ap.as_deref().unwrap()),
-    };
     if let Err(error) = gui::run_gui(project, image, log) {
         startup_error(1, format!("无法打开模拟器：{error}"));
     }
@@ -97,64 +97,66 @@ fn find_project_root() -> Option<PathBuf> {
     }
     candidates
         .into_iter()
-        .find(|dir| dir.join("guest").is_dir() || dir.join("firmware.bin").is_file())
+        .find(|dir| dir.join("guest").is_dir() || dir.join("firmware.bin").is_file() || dir.join("系统.bin").is_file())
 }
 
-fn ensure_guest(root: &Path) -> Result<(), String> {
-    let ap = root
-        .join("guest")
-        .join("data")
-        .join("ota")
-        .join("app")
-        .join("vela_ap.bin");
-    if ap.is_file() {
-        return Ok(());
+fn ensure_guest(root: &Path, source: &mut Option<PathBuf>) -> Result<bool, String> {
+    let guest = root.join("guest");
+    if extract::has_system(&guest) {
+        return Ok(true);
     }
-    let firmware = root.join("firmware.bin");
-    if !firmware.is_file() {
-        return Err(format!(
-            "未找到 {}，也未找到 {}",
-            ap.display(),
-            firmware.display()
-        ));
-    }
-    extract::extract_to(&firmware, &root.join("guest"))
-}
-
-fn unicorn_library_names() -> &'static [&'static str] {
-    #[cfg(windows)]
-    { &["unicorn.dll"] }
-    #[cfg(target_os = "macos")]
-    { &["libunicorn.dylib", "libunicorn.so"] }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    { &["libunicorn.so"] }
-    #[cfg(not(any(windows, unix)))]
-    { &["unicorn"] }
-}
-
-fn find_unicorn_library(root: &Path) -> Option<PathBuf> {
-    let exe = env::current_exe().ok()?;
-    let exe_dir = exe.parent()?;
-    let mut candidates = Vec::new();
-    if let Some(path) = env::var_os("N67_UNICORN") {
-        candidates.push(PathBuf::from(path));
-    }
-    for directory in [exe_dir.to_path_buf(), root.join("rust").join("runtime"), root.to_owned()] {
-        for name in unicorn_library_names() {
-            candidates.push(directory.join(name));
-        }
-    }
-    candidates.into_iter().find(|path| path.is_file())
+    let firmware = [root.join("firmware.bin"), root.join("系统.bin")]
+        .into_iter().find(|path| path.is_file());
+    let file = if let Some(file) = firmware.or_else(|| source.take()) {
+        file
+    } else if ["N67_BATCH", "N67_AUTOCLOSE_MS", "N67_TEMPORARY"].iter().any(|k| env::var_os(k).is_some()) {
+        return Err("缺少基础系统，请传入 N67CN 3.1.175 完整系统 .bin".into());
+    } else {
+        let Some(file) = installer::pick_system()? else { return Ok(false) };
+        file
+    };
+    extract::install_system(&file, &guest, None)?;
+    Ok(true)
 }
 
 // The list of compatible saves and the board must refer to identical AP bytes.
-fn prepare_image(root: &Path, source: Option<&Path>) -> Result<(import::Image, Option<import::Session>), String> {
-    let (mut image, files) = import::prepare(root, source, env::var_os("N67_SKIP_LAYOUT").is_some())?;
+fn prepare_image(root: &Path, source: Option<&Path>, skip_layout: bool) -> Result<(import::Image, Option<import::Session>), String> {
+    let (mut image, files) = import::prepare(root, source, skip_layout)?;
     if image.ap.is_none() {
         image.ap = Some(std::fs::read(root.join("guest/data/ota/app/vela_ap.bin"))
             .map_err(|e| format!("读取内置固件失败：{e}"))?);
     }
     Ok((image, files))
+}
+
+impl Project {
+    fn load(root: PathBuf, source: Option<PathBuf>, skip_layout: bool) -> Result<(Self, import::Image), String> {
+        let (image, files) = prepare_image(&root, source.as_deref(), skip_layout)?;
+        let p67 = image.resource.is_some();
+        let project = Self {
+            root, source,
+            startup: if p67 { PathBuf::new() } else { image.system.join("image/startup") },
+            model: if p67 { "P67CN" } else { "N67CN" },
+            id: Engine::firmware_id(image.ap.as_deref().unwrap()),
+            files: files.map(std::sync::Arc::new),
+        };
+        Ok((project, image))
+    }
+
+    fn reload(&self) -> Result<import::Image, String> {
+        let image = if let Some(files) = &self.files {
+            // A full BIN was unpacked once into a private session directory.
+            files.image()?
+        } else {
+            let (image, files) = prepare_image(&self.root, self.source.as_deref(), env::var_os("N67_SKIP_LAYOUT").is_some())?;
+            if files.is_some() { return Err("系统文件已更改，请重新导入。".into()); }
+            image
+        };
+        if Engine::firmware_id(image.ap.as_deref().unwrap()) != self.id {
+            return Err("固件已更改，请重新打开启动器。".into());
+        }
+        Ok(image)
+    }
 }
 
 fn run_sessions(
@@ -177,22 +179,16 @@ fn run_sessions(
         if hub.should_close() { break; }
         let log = BootLog::acquire(root);
         let launch = (|| -> Result<_, String> {
-            let (image, files) = match initial.take() {
-                Some(image) => (image, None),
-                None => {
-                    let (image, files) = prepare_image(root, project.source.as_deref())?;
-                    if Engine::firmware_id(image.ap.as_deref().unwrap()) != project.id {
-                        return Err("固件已更改，请重新打开启动器。".into());
-                    }
-                    (image, files)
-                }
+            let image = match initial.take() {
+                Some(image) => image,
+                None => project.reload()?,
             };
             let mut engine = create_engine(root, image, log.path())?;
             let (session, started) = request.open(&mut engine)?;
             engine.boot()?;
-            Ok((engine, session, started, files))
+            Ok((engine, session, started))
         })();
-        let (engine, session, started, _files) = match launch {
+        let (engine, session, started) = match launch {
             Ok(result) => result,
             Err(e) => {
                 eprintln!("[launcher] 开机失败：{e}");
@@ -255,14 +251,7 @@ fn create_engine(root: &Path, image: import::Image, log_path: Option<PathBuf>) -
     };
     println!("NAND 镜像: {} 字节（按页读取）", nand_image.len());
 
-    let library = find_unicorn_library(root).ok_or_else(|| format!(
-        "未找到 Unicorn 运行库（{}），请将对应平台的动态库放在程序旁，或设置 N67_UNICORN",
-        unicorn_library_names().join(", ")
-    ))?;
-    println!("Unicorn: {}", library.display());
-
     Engine::new(EngineConfig {
-        unicorn_dll: library,
         firmware_bin: firmware,
         imported_ap: image.ap,
         nand_image,

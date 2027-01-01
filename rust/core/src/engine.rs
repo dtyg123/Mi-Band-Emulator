@@ -1,7 +1,4 @@
-use crate::ffi::{
-    reg, UcHandle, UcOps, Unicorn, UC_CPU_ARM_CORTEX_M33, UC_HOOK_BLOCK, UC_HOOK_CODE,
-    UC_HOOK_INTR, UC_HOOK_MEM_READ, UC_HOOK_MEM_UNMAPPED, UC_HOOK_MEM_WRITE, UC_PROT_ALL,
-};
+use crate::cpu::{reg, Cpu, CpuHandle, CpuOps, Hook};
 use crate::font::{FontLine, GlyphCapture, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
 use crate::nand::{DATA, PAGE, SYSTEM_PAGES};
 use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
@@ -57,7 +54,6 @@ const HCI_HISTORY_LIMIT: usize = 4096;
 
 pub struct EngineConfig {
     pub imported_ap: Option<Vec<u8>>,
-    pub unicorn_dll: PathBuf,
     pub firmware_bin: PathBuf,
     pub nand_image: NandSource,
     pub font_ttf: PathBuf,
@@ -393,7 +389,7 @@ struct ControllerState {
 }
 
 struct EngineState {
-    ops: UcOps,
+    ops: CpuOps,
     nor: Box<[u8]>,
     bt: Box<[u8]>,
     psram: Box<[u8]>,
@@ -524,14 +520,13 @@ struct EngineState {
     battery_sampled_at: Instant,
 }
 
-/// Core Unicorn emulator for the N67CN firmware.
+/// Board emulator for the N67CN firmware.
 ///
-/// `Engine` is intentionally single-threaded and must not be moved after
-/// construction. MMIO and code hooks hold a raw pointer to the boxed internal
-/// state, so moving the `Engine` value would invalidate callback user data.
-/// It is therefore neither `Send` nor `Sync`.
+/// The CPU and its callbacks share single-threaded state. Moving the outer
+/// Engine keeps the boxed board at its original address. Reset must discard
+/// all callbacks and mappings before replacing the board or its buffers.
 pub struct Engine {
-    unicorn: Unicorn,
+    cpu: Cpu,
     state: Box<EngineState>,
     _pin: PhantomPinned,
 }
@@ -555,13 +550,7 @@ impl Engine {
         let psram = vec![0u8; PSRAM_SIZE].into_boxed_slice();
         let ram = vec![0u8; RAM_SIZE].into_boxed_slice();
 
-        let mut unicorn = catch_unwind(|| Unicorn::open(&cfg.unicorn_dll))
-            .map_err(|p| format!("loading Unicorn library: {}", panic_message(p)))?;
-        catch_unwind(AssertUnwindSafe(|| {
-            unicorn.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M33)
-        }))
-        .map_err(|p| format!("setting Cortex-M33: {}", panic_message(p)))?;
-
+        let cpu = Cpu::new();
         let mut data_pages = HashMap::new();
         if let Some(seed_root) = find_seed_root(&cfg.firmware_bin).filter(|_| base != p67::BASE) {
             if seed_root.exists() {
@@ -578,7 +567,7 @@ impl Engine {
             }
         }
 
-        let ops = unicorn.ops();
+        let ops = cpu.ops();
         let is_ap = cfg
             .firmware_bin
             .file_name()
@@ -600,7 +589,7 @@ impl Engine {
         ));
         state.firmware_id = Self::firmware_id(&firmware);
         state.n67_31175 = state.firmware_id == (7_774_696, 0x32f59155);
-        let mut engine = Engine { unicorn, state, _pin: PhantomPinned };
+        let mut engine = Engine { cpu, state, _pin: PhantomPinned };
         engine.attach()?;
         Ok(engine)
     }
@@ -614,7 +603,7 @@ impl Engine {
             (*state_ptr).timer_ctx[1].index = 1;
         }
 
-        catch_unwind(AssertUnwindSafe(|| unsafe { configure(&mut self.unicorn, state_ptr) }))
+        catch_unwind(AssertUnwindSafe(|| unsafe { configure(&mut self.cpu, state_ptr) }))
             .map_err(|payload| format!("configuring emulator: {}", panic_message(payload)))
     }
 
@@ -722,7 +711,7 @@ impl Engine {
         self.state.touch_queue.push(report);
     }
 
-    /// Run one bounded Unicorn emulation slice.
+    /// Run one bounded CPU emulation slice.
     pub fn step(&mut self) -> Result<(), String> {
         self.state.installer.check_timeout();
         if let Some(error) = &self.state.error {
@@ -752,16 +741,16 @@ impl Engine {
         let pc = self.state.pc;
         self.state.blocks_left = SLICE_BLOCKS;
         let err = self
-            .unicorn
-            .emu_start(pc | 1, 0, 0, self.state.instruction_limit);
+            .cpu
+            .run(pc | 1, self.state.instruction_limit);
         self.state.steps += 1;
         if err != 0 {
             let message = format!(
-                "emu_start failed: {} ({}) at pc={:#x} lr={:#x}",
+                "Thumb execution failed: {} ({}) at pc={:#x} lr={:#x}",
                 err,
-                self.unicorn.strerror(err),
-                self.unicorn.reg_read(reg::PC),
-                self.unicorn.reg_read(reg::LR)
+                self.cpu.strerror(err),
+                self.cpu.reg_read(reg::PC),
+                self.cpu.reg_read(reg::LR)
             );
             self.state.error = Some(message.clone());
             return Err(message);
@@ -770,14 +759,14 @@ impl Engine {
             return Err(error.clone());
         }
 
-        // Yield outside Unicorn, so input is polled between idle IRQs.
+        // Yield outside the interpreter, so input is polled between idle IRQs.
         if let Some(delay) = self.state.idle_pause.take() {
             std::thread::sleep(delay);
         }
         if matches!(self.state.power, PowerState::Off | PowerState::Restarting) {
             return self.persist_log();
         }
-        let next_pc = self.unicorn.reg_read(reg::PC);
+        let next_pc = self.cpu.reg_read(reg::PC);
         if next_pc == 0 {
             self.state.stopped = true;
         } else {
@@ -1120,7 +1109,6 @@ impl Drop for Engine {
         if let Some(path) = &self.state.log_path {
             let _ = fs::write(path, &self.state.log);
         }
-        self.unicorn.close();
     }
 }
 
@@ -1597,7 +1585,7 @@ fn repair_screen_font_cached(s: &EngineState, frame: &mut [u8]) -> bool {
 
 impl EngineState {
     fn new(
-        ops: UcOps,
+        ops: CpuOps,
         nor: Box<[u8]>,
         bt: Box<[u8]>,
         psram: Box<[u8]>,
@@ -1917,13 +1905,12 @@ const REGS: [Option<i32>; 54] = [
     None,
 ];
 
-unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
+unsafe fn configure(uc: &mut Cpu, state_ptr: *mut EngineState) {
     let s = &mut *state_ptr;
     for alias in [0xc000000u64, 0x28000000, 0x2c000000] {
         uc.mem_map_ptr(
             alias,
             NOR_SIZE as u64,
-            UC_PROT_ALL,
             s.nor.as_mut_ptr() as *mut c_void,
         );
     }
@@ -1931,21 +1918,20 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
         uc.mem_map_ptr(
             alias,
             BT_SIZE as u64,
-            UC_PROT_ALL,
             s.bt.as_mut_ptr() as *mut c_void,
         );
     }
-    uc.mem_map(0xd0000000, 0x1000000, UC_PROT_ALL);
-    uc.mem_map(0x07ff0000, 0x10000, UC_PROT_ALL);
+    uc.mem_map(0xd0000000, 0x1000000);
+    uc.mem_map(0x07ff0000, 0x10000);
     // Only this peripheral page needs read side effects. A global memory
     // read hook also instruments every pixel read in the software renderer.
-    uc.mem_map(0x40001000, 0x00fff000, UC_PROT_ALL);
+    uc.mem_map(0x40001000, 0x00fff000);
     uc.mmio_map(
         0x40000000,
         4096,
-        system_read as *const () as *mut c_void,
+        system_read,
         state_ptr.cast(),
-        system_write as *const () as *mut c_void,
+        system_write,
         state_ptr.cast(),
     );
     must_write_u32(uc, 0x400000c0, 1);
@@ -1961,18 +1947,18 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
     uc.mmio_map(
         0x40084000,
         4096,
-        timer_read as *const () as *mut c_void,
+        timer_read,
         &mut s.timer_ctx[0] as *mut TimerContext as *mut c_void,
-        timer_write as *const () as *mut c_void,
+        timer_write,
         &mut s.timer_ctx[0] as *mut TimerContext as *mut c_void,
     );
     uc.mem_unmap(0x40003000, 4096);
     uc.mmio_map(
         0x40003000,
         4096,
-        timer_read as *const () as *mut c_void,
+        timer_read,
         &mut s.timer_ctx[1] as *mut TimerContext as *mut c_void,
-        timer_write as *const () as *mut c_void,
+        timer_write,
         &mut s.timer_ctx[1] as *mut TimerContext as *mut c_void,
     );
 
@@ -1980,9 +1966,9 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
     uc.mmio_map(
         0x40009000,
         4096,
-        spi_read as *const () as *mut c_void,
+        spi_read,
         state_ptr as *mut c_void,
-        spi_write as *const () as *mut c_void,
+        spi_write,
         state_ptr as *mut c_void,
     );
 
@@ -1990,9 +1976,9 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
     uc.mmio_map(
         0x40140000,
         4096,
-        flash_read as *const () as *mut c_void,
+        flash_read,
         state_ptr as *mut c_void,
-        flash_write as *const () as *mut c_void,
+        flash_write,
         state_ptr as *mut c_void,
     );
     must_write_u32(uc, 0x40168058, 0x50);
@@ -2001,17 +1987,16 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
     uc.mmio_map(
         0x40160000,
         4096,
-        ps_read as *const () as *mut c_void,
+        ps_read,
         state_ptr as *mut c_void,
-        ps_write as *const () as *mut c_void,
+        ps_write,
         state_ptr as *mut c_void,
     );
-    uc.mem_map(0x50000000, 0x01000000, UC_PROT_ALL);
+    uc.mem_map(0x50000000, 0x01000000);
     for alias in [0x38000000u64, 0x18000000, 0x3c000000, 0x1c000000] {
         uc.mem_map_ptr(
             alias,
             PSRAM_SIZE as u64,
-            UC_PROT_ALL,
             s.psram.as_mut_ptr() as *mut c_void,
         );
     }
@@ -2019,11 +2004,10 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
         uc.mem_map_ptr(
             alias,
             RAM_SIZE as u64,
-            UC_PROT_ALL,
             s.ram.as_mut_ptr() as *mut c_void,
         );
     }
-    uc.mem_map(0xe0000000, 0x100000, UC_PROT_ALL);
+    uc.mem_map(0xe0000000, 0x100000);
     must_write_u32(uc, 0xe000ed90, 0x1000);
     must_write_u32(uc, 0xe000ed00, 0x410f_d213);
     uc.reg_write(reg::SP, 0x2015fe60);
@@ -2031,23 +2015,20 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
     let ud = state_ptr as *mut c_void;
     if s.instruction_limit == 0 {
         uc.hook_add(
-            UC_HOOK_BLOCK,
-            slice_hook as *const () as *mut c_void,
+            Hook::Block(slice_hook),
             ud,
             1,
             0,
         );
     }
     uc.hook_add(
-        UC_HOOK_MEM_UNMAPPED,
-        mem_fault as *const () as *mut c_void,
+        Hook::Fault(mem_fault),
         ud,
         1,
         0,
     );
     uc.hook_add(
-        UC_HOOK_INTR,
-        intr_hook as *const () as *mut c_void,
+        Hook::Interrupt(intr_hook),
         ud,
         1,
         0,
@@ -2072,8 +2053,7 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
             .and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok());
         if let (Some(start), Some(len)) = (start, len) {
             uc.hook_add(
-                UC_HOOK_MEM_WRITE,
-                trace_fb_hook as *const () as *mut c_void,
+                Hook::Write(trace_fb_hook),
                 ud,
                 start,
                 start + len,
@@ -2083,8 +2063,7 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
     if std::env::var_os("N67_TEST_UI").is_some() {
         for (b, e) in [(0x2011_0a58u64, 0x2011_0a98u64), (0x2011_5a68, 0x2011_5aa8)] {
             uc.hook_add(
-                UC_HOOK_MEM_READ,
-                ringbuf_hook as *const () as *mut c_void,
+                Hook::Read(ringbuf_hook),
                 ud,
                 b,
                 e,
@@ -2093,8 +2072,7 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
         if std::env::var_os("N67_TEST_RINGW").is_some() {
             for (b, e) in [(0x2011_0a33u64, 0x2011_0a47u64), (0x2011_5a43, 0x2011_5a57)] {
                 uc.hook_add(
-                    UC_HOOK_MEM_WRITE,
-                    ringw_hook as *const () as *mut c_void,
+                    Hook::Write(ringw_hook),
                     ud,
                     b,
                     e,
@@ -2107,9 +2085,9 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
     uc.mmio_map(
         0x40500000,
         4096,
-        nand_read_mmio as *const () as *mut c_void,
+        nand_read_mmio,
         ud,
-        nand_write_mmio as *const () as *mut c_void,
+        nand_write_mmio,
         ud,
     );
     for (index, address) in [0x40007000u64, 0x40068000].into_iter().enumerate() {
@@ -2117,13 +2095,13 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
         uc.mmio_map(
             address,
             4096,
-            controller_read as *const () as *mut c_void,
+            controller_read,
             &mut s.controllers[index] as *mut ControllerState as *mut c_void,
-            controller_write as *const () as *mut c_void,
+            controller_write,
             &mut s.controllers[index] as *mut ControllerState as *mut c_void,
         );
     }
-    uc.mem_map(0x30000000, 0x10000, UC_PROT_ALL);
+    uc.mem_map(0x30000000, 0x10000);
     must_write(uc, 0x30000000, &vec![0xff; 0x10000]);
     power::configure(uc, ud, s.base);
     if s.base == p67::BASE {
@@ -2149,9 +2127,9 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
         add_code(uc, capture_glyph_hook, ud, 0xc24c64c);
         add_code(uc, capture_glyph_pixel_hook, ud, 0xc2614fc);
         add_code(uc, capture_glyph_end_hook, ud, 0xc24c6f4);
-        uc.mem_map(MASK_BASE, 0x4000, UC_PROT_ALL);
+        uc.mem_map(MASK_BASE, 0x4000);
         add_code(uc, glyph_bitmap_hook, ud, 0xc24c794);
-        uc.mem_map(ICON_BASE, ICON_BYTES, UC_PROT_ALL);
+        uc.mem_map(ICON_BASE, ICON_BYTES);
         add_code(uc, qr_matrix_hook, ud, 0xc256182);
         add_code(uc, indexed_icon_hook, ud, 0xc24f1f4);
     }
@@ -2219,8 +2197,7 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
             (0x2011_5a00u64, 0x2011_5a80u64),
         ] {
             uc.hook_add(
-                UC_HOOK_MEM_READ,
-                qmem_hook as *const () as *mut c_void,
+                Hook::Read(qmem_hook),
                 ud,
                 begin,
                 end,
@@ -2266,8 +2243,7 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
                 u64::from_str_radix(parts[4].trim().trim_start_matches("0x"), 16).unwrap_or(0x200);
             if len > 0 {
                 uc.hook_add(
-                    UC_HOOK_MEM_WRITE,
-                    trace_memw_hook as *const () as *mut c_void,
+                    Hook::Write(trace_memw_hook),
                     ud,
                     addr,
                     addr + len - 1,
@@ -2306,8 +2282,8 @@ unsafe fn configure(uc: &mut Unicorn, state_ptr: *mut EngineState) {
 }
 
 fn add_code(
-    uc: &mut Unicorn,
-    callback: unsafe extern "C" fn(UcHandle, u64, u32, *mut c_void),
+    uc: &mut Cpu,
+    callback: unsafe extern "C" fn(CpuHandle, u64, u32, *mut c_void),
     user_data: *mut c_void,
     address: u64,
 ) {
@@ -2330,27 +2306,26 @@ fn add_code(
         return;
     }
     uc.hook_add(
-        UC_HOOK_CODE,
-        callback as *const () as *mut c_void,
+        Hook::Code(callback),
         user_data,
         address,
         address,
     );
 }
 
-fn must_write(uc: &Unicorn, address: u64, bytes: &[u8]) {
+fn must_write(uc: &Cpu, address: u64, bytes: &[u8]) {
     if let Err(error) = uc.mem_write(address, bytes) {
         panic!("mem_write({:#x}) failed: {}", address, error);
     }
 }
 
-fn must_write_u32(uc: &Unicorn, address: u64, value: u32) {
+fn must_write_u32(uc: &Cpu, address: u64, value: u32) {
     must_write(uc, address, &value.to_le_bytes());
 }
 
 // ---- ARM execution hooks -------------------------------------------------
 
-unsafe extern "C" fn slice_hook(_: UcHandle, _: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn slice_hook(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
     let s = &mut *(data as *mut EngineState);
     if s.blocks_left == 0 {
         s.ops.emu_stop();
@@ -2360,7 +2335,7 @@ unsafe extern "C" fn slice_hook(_: UcHandle, _: u64, _: u32, data: *mut c_void) 
 }
 
 unsafe extern "C" fn mem_fault(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     access: i32,
     address: u64,
     _size: u32,
@@ -2374,7 +2349,7 @@ unsafe extern "C" fn mem_fault(
     false
 }
 
-unsafe extern "C" fn intr_hook(_uc: UcHandle, number: u32, user_data: *mut c_void) {
+unsafe extern "C" fn intr_hook(_uc: CpuHandle, number: u32, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
@@ -2411,7 +2386,7 @@ unsafe extern "C" fn intr_hook(_uc: UcHandle, number: u32, user_data: *mut c_voi
     s.write_regs(&frame);
 }
 
-unsafe extern "C" fn floor_hook(_uc: UcHandle, _address: u64, _size: u32, user_data: *mut c_void) {
+unsafe extern "C" fn floor_hook(_uc: CpuHandle, _address: u64, _size: u32, user_data: *mut c_void) {
     if !user_data.is_null() {
         (&mut *(user_data as *mut EngineState))
             .ops
@@ -2419,7 +2394,7 @@ unsafe extern "C" fn floor_hook(_uc: UcHandle, _address: u64, _size: u32, user_d
     }
 }
 
-unsafe extern "C" fn report_hook(_uc: UcHandle, _address: u64, _size: u32, user_data: *mut c_void) {
+unsafe extern "C" fn report_hook(_uc: CpuHandle, _address: u64, _size: u32, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
@@ -2439,7 +2414,7 @@ unsafe extern "C" fn report_hook(_uc: UcHandle, _address: u64, _size: u32, user_
     s.set_error(message);
 }
 
-unsafe extern "C" fn emit_hook(_uc: UcHandle, _address: u64, _size: u32, user_data: *mut c_void) {
+unsafe extern "C" fn emit_hook(_uc: CpuHandle, _address: u64, _size: u32, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
@@ -2450,7 +2425,7 @@ unsafe extern "C" fn emit_hook(_uc: UcHandle, _address: u64, _size: u32, user_da
     }
 }
 
-unsafe extern "C" fn system_read(_: UcHandle, offset: u64, size: u32, data: *mut c_void) -> u64 {
+unsafe extern "C" fn system_read(_: CpuHandle, offset: u64, size: u32, data: *mut c_void) -> u64 {
     let regs = &mut (*(data as *mut EngineState)).system_regs;
     if offset == 0xa0 {
         regs[0xa0] &= !8; // Bluetooth wake request acknowledged on read.
@@ -2465,7 +2440,7 @@ unsafe extern "C" fn system_read(_: UcHandle, offset: u64, size: u32, data: *mut
 }
 
 unsafe extern "C" fn system_write(
-    _: UcHandle,
+    _: CpuHandle,
     offset: u64,
     size: u32,
     value: u64,
@@ -2497,7 +2472,7 @@ fn complete_serial_tx(s: &EngineState, p67: bool) -> bool {
     }
 }
 
-unsafe extern "C" fn send_hook(_uc: UcHandle, address: u64, _size: u32, user_data: *mut c_void) {
+unsafe extern "C" fn send_hook(_uc: CpuHandle, address: u64, _size: u32, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
@@ -2540,7 +2515,7 @@ unsafe extern "C" fn send_hook(_uc: UcHandle, address: u64, _size: u32, user_dat
     let _ = s.write_bytes(result_pointer, &[1]);
 }
 
-unsafe extern "C" fn nsh_hook(_uc: UcHandle, _address: u64, _size: u32, user_data: *mut c_void) {
+unsafe extern "C" fn nsh_hook(_uc: CpuHandle, _address: u64, _size: u32, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
@@ -2605,7 +2580,7 @@ fn host_battery_percent() -> u8 {
 }
 
 unsafe extern "C" fn voltage_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -2630,7 +2605,7 @@ fn battery_voltage_uv(percent: u8) -> u64 {
 // policy intact. The skin reading is corrected by -1 °C in the firmware.
 const TEMPERATURE_C: i32 = 25;
 
-unsafe extern "C" fn temperature_hook(_: UcHandle, _: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn temperature_hook(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
     let Some(s) = data.cast::<EngineState>().as_mut() else { return };
     let lr = s.ops.reg_read(reg::LR);
     let celsius = match lr {
@@ -2644,7 +2619,7 @@ unsafe extern "C" fn temperature_hook(_: UcHandle, _: u64, _: u32, data: *mut c_
 
 // The gauge and healthd are optional at runtime. Keep their original reads
 // consistent with the value published by the simulator when they are present.
-unsafe extern "C" fn capacity_hook(_: UcHandle, address: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn capacity_hook(_: CpuHandle, address: u64, _: u32, data: *mut c_void) {
     let s = &mut *(data as *mut EngineState);
     if address == 0xc44cd48 {
         // The low-battery reminder requests physical power-off at 0%. Let
@@ -2681,7 +2656,7 @@ fn battery_message(percent: u8, charging: bool) -> [u8; 32] {
 }
 
 unsafe extern "C" fn nand_read_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -2720,7 +2695,7 @@ unsafe extern "C" fn nand_read_hook(
 }
 
 unsafe extern "C" fn modify_page_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -2754,7 +2729,7 @@ unsafe extern "C" fn modify_page_hook(
     s.ops.reg_write(reg::PC, lr);
 }
 
-unsafe extern "C" fn zinitix_hook(_uc: UcHandle, address: u64, _size: u32, user_data: *mut c_void) {
+unsafe extern "C" fn zinitix_hook(_uc: CpuHandle, address: u64, _size: u32, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
@@ -2839,7 +2814,7 @@ fn zinitix_transfer(s: &mut EngineState, write: bool, pointer: u64, count: usize
     s.ops.reg_write(reg::PC, lr);
 }
 
-unsafe extern "C" fn panel_hook(_uc: UcHandle, _address: u64, _size: u32, user_data: *mut c_void) {
+unsafe extern "C" fn panel_hook(_uc: CpuHandle, _address: u64, _size: u32, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
@@ -2851,7 +2826,7 @@ unsafe extern "C" fn panel_hook(_uc: UcHandle, _address: u64, _size: u32, user_d
 }
 
 unsafe extern "C" fn software_draw_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -2875,7 +2850,7 @@ unsafe extern "C" fn software_draw_hook(
 }
 
 unsafe extern "C" fn lcd_copy_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -2956,7 +2931,7 @@ const ICON_BYTES: u64 = ((ICON_MAX_W * ICON_MAX_H * 4 + 0xfff) & !0xfff) as u64;
 
 // The LVGL encoder has completed masking here. Its matrix is LSB first,
 // before the canvas writer mixes packed rows and aligned surface strides.
-unsafe extern "C" fn qr_matrix_hook(_: UcHandle, _: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn qr_matrix_hook(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
     let Some(s) = (data as *mut EngineState).as_mut() else { return };
     s.qr_canvas = None;
     let word = |a| s.read_bytes(a, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64);
@@ -2993,7 +2968,7 @@ fn qr_pixels(bits: &[u8], width: usize) -> Option<Vec<u8>> {
     Some(pixels)
 }
 
-unsafe extern "C" fn indexed_icon_hook(_: UcHandle, _: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn indexed_icon_hook(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
     let Some(s) = (data as *mut EngineState).as_mut() else {
         return;
     };
@@ -3140,7 +3115,7 @@ fn expand_indexed_icon(
 }
 
 const MASK_BASE: u64 = 0x3001_0000;
-unsafe extern "C" fn glyph_bitmap_hook(_: UcHandle, _: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn glyph_bitmap_hook(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
     let Some(s) = (data as *mut EngineState).as_mut() else {
         return;
     };
@@ -3176,7 +3151,7 @@ unsafe extern "C" fn glyph_bitmap_hook(_: UcHandle, _: u64, _: u32, data: *mut c
 // measured ink box lets the display repair redraw each text line with MiSans
 // and follow scroll animations without tearing.
 unsafe extern "C" fn capture_glyph_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -3206,7 +3181,7 @@ unsafe extern "C" fn capture_glyph_hook(
 }
 
 unsafe extern "C" fn capture_glyph_pixel_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -3238,7 +3213,7 @@ unsafe extern "C" fn capture_glyph_pixel_hook(
 }
 
 unsafe extern "C" fn capture_glyph_end_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -3350,7 +3325,7 @@ fn repair_frame(s: &mut EngineState, frame: &mut [u8]) {
 }
 
 unsafe extern "C" fn trace_pixcall_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -3381,7 +3356,7 @@ unsafe extern "C" fn trace_pixcall_hook(
 /// algorithm in host code for the whole clipped rectangle, then return from
 /// the draw-unit function at 0xc24e3ea.
 unsafe extern "C" fn fast_blend_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -3468,7 +3443,7 @@ unsafe extern "C" fn fast_blend_hook(
 
 // LVGL's ARGB path splits the alpha channel into a mask before compositing.
 // Run the clipped rows on the host, leaving transforms and clipping to LVGL.
-unsafe extern "C" fn split_alpha_hook(_: UcHandle, _: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn split_alpha_hook(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
     let s = &*(data as *const EngineState);
     let width = s.ops.reg_read(reg::R2) as usize;
     let height = s.ops.reg_read(reg::R1) as usize;
@@ -3525,7 +3500,7 @@ fn blend_pixel(dst: &mut [u8], src: &[u8], opacity: u32, mask: Option<u8>) {
 
 // At this branch R6 is the display's set_px_cb, R10 the clipped source.
 // Only accelerate the known BGR888 callback with a fully bounded SRAM target.
-unsafe extern "C" fn fast_surface_hook(_: UcHandle, _: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn fast_surface_hook(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
     let s = &mut *(data as *mut EngineState);
     let dest = s.ops.reg_read(reg::R11);
     if s.ops.reg_read(reg::R6) != 0xc2614fd
@@ -3611,7 +3586,7 @@ unsafe extern "C" fn fast_surface_hook(_: UcHandle, _: u64, _: u32, data: *mut c
 /// same conversion for an entire line in host code, then jump to the row
 /// advance at 0xc16ca06.
 unsafe extern "C" fn fast_argb_bgr_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -3659,7 +3634,7 @@ unsafe extern "C" fn fast_argb_bgr_hook(
 }
 
 unsafe extern "C" fn capture_screen_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -3759,19 +3734,18 @@ fn atomic_note_write(s: &mut EngineState, address: u64, size: u64) {
     }
 }
 
-fn track_fb_writes(uc: &mut Unicorn, ud: *mut c_void) {
+fn track_fb_writes(uc: &mut Cpu, ud: *mut c_void) {
     uc.hook_add(
-        UC_HOOK_MEM_WRITE,
-        fb_write_hook as *const () as *mut c_void,
+        Hook::Write(fb_write_hook),
         ud,
         0x2000_0000,
         0x2000_0000 + FRAME_BYTES as u64 - 1,
     );
 }
 
-/// Fires before each Unicorn guest write into the SRAM draw buffer.
+/// Fires before each guest write into the SRAM draw buffer.
 unsafe extern "C" fn fb_write_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _access: i32,
     address: u64,
     size: u32,
@@ -3786,7 +3760,7 @@ unsafe extern "C" fn fb_write_hook(
 }
 
 unsafe extern "C" fn pan_display_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -3820,7 +3794,7 @@ unsafe extern "C" fn pan_display_hook(
 // throw animation. Coalesced mouse reports can make the final sample span
 // an entire drag. Clear vertical velocity, leaving scroll-end and snap logic
 // to LVGL. R4 points to lv_indev_t at this instruction.
-unsafe extern "C" fn stop_vertical_throw(_: UcHandle, _: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn stop_vertical_throw(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
     let Some(s) = (data as *const EngineState).as_ref() else {
         return;
     };
@@ -3843,7 +3817,7 @@ const SETUP_RETURN: u64 = 0x3000_fff0;
 // The page callback dereferences its argument as a one-byte success flag.
 const SETUP_SUCCESS_FLAG: u64 = 0x3000_fff4;
 // Run the setup wizard's page dispatcher on the LVGL thread between redraws.
-unsafe extern "C" fn setup_page_hook(_: UcHandle, address: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn setup_page_hook(_: CpuHandle, address: u64, _: u32, data: *mut c_void) {
     let Some(s) = (data as *mut EngineState).as_mut() else {
         return;
     };
@@ -3925,7 +3899,7 @@ unsafe extern "C" fn setup_page_hook(_: UcHandle, address: u64, _: u32, data: *m
 }
 
 unsafe extern "C" fn touch_return_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -3944,7 +3918,7 @@ unsafe extern "C" fn touch_return_hook(
     }
 }
 
-unsafe extern "C" fn finish_hook(_uc: UcHandle, _address: u64, _size: u32, user_data: *mut c_void) {
+unsafe extern "C" fn finish_hook(_uc: CpuHandle, _address: u64, _size: u32, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
@@ -3964,7 +3938,7 @@ unsafe extern "C" fn finish_hook(_uc: UcHandle, _address: u64, _size: u32, user_
 
 /// Free-form extra probe: N67_TEST_EXTRA="0xaddr,0xaddr,...".
 unsafe extern "C" fn probe_extra_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -4021,7 +3995,7 @@ unsafe extern "C" fn probe_extra_hook(
 // LVGL reads CLOCK_MONOTONIC in milliseconds. The guest timer advances with
 // emulated CPU work, so an idle screen can otherwise turn a tap into a hold.
 // Anchor at the first visible UI tick to preserve timers created during boot.
-unsafe extern "C" fn ui_clock_hook(_: UcHandle, _: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn ui_clock_hook(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
     let s = &mut *(data as *mut EngineState);
     if !s.panel_lock {
         return;
@@ -4033,7 +4007,7 @@ unsafe extern "C" fn ui_clock_hook(_: UcHandle, _: u64, _: u32, data: *mut c_voi
     s.ops.reg_write(reg::R0, u64::from(ms));
 }
 
-unsafe extern "C" fn rtc_hook(_uc: UcHandle, _address: u64, _size: u32, user_data: *mut c_void) {
+unsafe extern "C" fn rtc_hook(_uc: CpuHandle, _address: u64, _size: u32, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
@@ -4076,7 +4050,7 @@ fn ui_probes() -> impl Iterator<Item = u64> {
 }
 
 /// Generic execution probe: log that a specific firmware address was reached.
-unsafe extern "C" fn probe_hook(_uc: UcHandle, address: u64, _size: u32, user_data: *mut c_void) {
+unsafe extern "C" fn probe_hook(_uc: CpuHandle, address: u64, _size: u32, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
@@ -4243,7 +4217,7 @@ unsafe extern "C" fn probe_hook(_uc: UcHandle, address: u64, _size: u32, user_da
 }
 
 unsafe extern "C" fn ringw_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _access: i32,
     address: u64,
     size: u32,
@@ -4266,7 +4240,7 @@ unsafe extern "C" fn ringw_hook(
 }
 
 unsafe extern "C" fn ringbuf_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _access: i32,
     address: u64,
     size: u32,
@@ -4294,7 +4268,7 @@ unsafe extern "C" fn ringbuf_hook(
 }
 
 unsafe extern "C" fn trace_fb_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _access: i32,
     address: u64,
     size: u32,
@@ -4320,7 +4294,7 @@ unsafe extern "C" fn trace_fb_hook(
 }
 
 unsafe extern "C" fn trace_memw_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _access: i32,
     address: u64,
     size: u32,
@@ -4373,7 +4347,7 @@ unsafe extern "C" fn trace_memw_hook(
 }
 
 unsafe extern "C" fn trace_icon_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -4465,7 +4439,7 @@ unsafe extern "C" fn trace_icon_hook(
 }
 
 unsafe extern "C" fn trace_blit_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -4603,7 +4577,7 @@ fn clut_debug(f: u64, idx: usize, grey: u32, value: u32, dst: u64, src: u64) {
 /// BGRA colour. Replacing the grey placeholder in place makes both this
 /// path and the big-blit path (0xc24f1f4) paint the real logo.
 unsafe extern "C" fn clut_source_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -4643,7 +4617,7 @@ unsafe extern "C" fn clut_source_hook(
 /// row buffer (0x3d3670e8, 336*4 bytes, alpha forced to 0xff by 0xc24f632).
 /// Same CLUT substitution as clut_source_hook, for the other blit path.
 unsafe extern "C" fn clut_fix_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -4680,7 +4654,7 @@ unsafe extern "C" fn clut_fix_hook(
 }
 
 unsafe extern "C" fn trace_pix_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -4751,7 +4725,7 @@ unsafe extern "C" fn trace_pix_hook(
 }
 
 unsafe extern "C" fn trace_draw_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     address: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -4808,7 +4782,7 @@ unsafe extern "C" fn trace_draw_hook(
 }
 
 unsafe extern "C" fn qmem_hook(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     _access: i32,
     address: u64,
     size: u32,
@@ -4827,7 +4801,7 @@ unsafe extern "C" fn qmem_hook(
     eprintln!("[qmem] read {address:#010x} size={size} value={value:#x} pc={pc:#x} lr={lr:#x}");
 }
 
-unsafe extern "C" fn tick_hook(_uc: UcHandle, _address: u64, _size: u32, user_data: *mut c_void) {
+unsafe extern "C" fn tick_hook(_uc: CpuHandle, _address: u64, _size: u32, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
@@ -5067,7 +5041,7 @@ unsafe extern "C" fn tick_hook(_uc: UcHandle, _address: u64, _size: u32, user_da
 // ---- MMIO callbacks ------------------------------------------------------
 
 unsafe extern "C" fn timer_read(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     offset: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -5093,7 +5067,7 @@ unsafe extern "C" fn timer_read(
 }
 
 unsafe extern "C" fn timer_write(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     offset: u64,
     _size: u32,
     value: u64,
@@ -5112,7 +5086,7 @@ unsafe extern "C" fn timer_write(
 }
 
 unsafe extern "C" fn spi_read(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     offset: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -5135,7 +5109,7 @@ unsafe extern "C" fn spi_read(
 }
 
 unsafe extern "C" fn spi_write(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     offset: u64,
     _size: u32,
     value: u64,
@@ -5165,7 +5139,7 @@ unsafe extern "C" fn spi_write(
 }
 
 unsafe extern "C" fn flash_read(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     offset: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -5184,7 +5158,7 @@ unsafe extern "C" fn flash_read(
 }
 
 unsafe extern "C" fn flash_write(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     offset: u64,
     _size: u32,
     value: u64,
@@ -5211,7 +5185,7 @@ unsafe extern "C" fn flash_write(
 }
 
 unsafe extern "C" fn ps_read(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     offset: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -5232,7 +5206,7 @@ unsafe extern "C" fn ps_read(
 }
 
 unsafe extern "C" fn ps_write(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     offset: u64,
     _size: u32,
     value: u64,
@@ -5246,7 +5220,7 @@ unsafe extern "C" fn ps_write(
 }
 
 unsafe extern "C" fn nand_read_mmio(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     offset: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -5265,7 +5239,7 @@ unsafe extern "C" fn nand_read_mmio(
 }
 
 unsafe extern "C" fn nand_write_mmio(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     offset: u64,
     _size: u32,
     value: u64,
@@ -5293,7 +5267,7 @@ unsafe extern "C" fn nand_write_mmio(
 }
 
 unsafe extern "C" fn controller_read(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     offset: u64,
     _size: u32,
     user_data: *mut c_void,
@@ -5313,7 +5287,7 @@ unsafe extern "C" fn controller_read(
 }
 
 unsafe extern "C" fn controller_write(
-    _uc: UcHandle,
+    _uc: CpuHandle,
     offset: u64,
     _size: u32,
     value: u64,

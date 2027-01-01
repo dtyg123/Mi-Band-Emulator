@@ -153,6 +153,23 @@ impl Installer {
 
 #[cfg(windows)]
 fn pick_file() -> Result<Option<PathBuf>, String> {
+    pick_windows(false)
+}
+
+pub(crate) fn pick_system() -> Result<Option<PathBuf>, String> {
+    #[cfg(windows)]
+    { pick_windows(true) }
+    #[cfg(not(windows))]
+    {
+        Ok(rfd::FileDialog::new()
+            .set_title("导入手环系统 .bin")
+            .add_filter("手环系统", &["bin", "BIN"])
+            .pick_file())
+    }
+}
+
+#[cfg(windows)]
+fn pick_windows(system: bool) -> Result<Option<PathBuf>, String> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows_sys::Win32::UI::Controls::Dialogs::{
         CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
@@ -161,8 +178,10 @@ fn pick_file() -> Result<Option<PathBuf>, String> {
     let mut buffer = vec![0u16; 32768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        lpstrTitle: windows_sys::w!("选择快应用或表盘安装包"),
-        lpstrFilter: windows_sys::w!("快应用与表盘 (*.rpk;*.face;*.bin)\0*.rpk;*.face;*.bin\0所有文件 (*.*)\0*.*\0"),
+        lpstrTitle: if system { windows_sys::w!("导入手环系统 .bin") }
+            else { windows_sys::w!("选择快应用或表盘安装包") },
+        lpstrFilter: if system { windows_sys::w!("手环系统 (*.bin)\0*.bin\0") }
+            else { windows_sys::w!("快应用与表盘 (*.rpk;*.face;*.bin)\0*.rpk;*.face;*.bin\0所有文件 (*.*)\0*.*\0") },
         nFilterIndex: 1,
         lpstrFile: buffer.as_mut_ptr(),
         nMaxFile: buffer.len() as u32,

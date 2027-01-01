@@ -11,8 +11,8 @@ struct Session {
     last_error: Option<String>,
 }
 
-// Unicorn state is allocated on the heap and only ever touched while holding
-// the session Mutex, so the session can be sent across JNI threads safely.
+// The CPU, board and their shared bus never escape this session. All JNI
+// access, including destruction, is serialized by the session mutex.
 unsafe impl Send for Session {}
 
 struct Registry {
@@ -26,17 +26,29 @@ fn registry() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(Registry { next: 1, sessions: HashMap::new() }))
 }
 
-fn find_unicorn(root: &std::path::Path) -> Option<PathBuf> {
-    [
-        root.join("libunicorn.so"),
-        root.join("guest").join("libunicorn.so"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
-}
-
 fn user_error(env: &mut JNIEnv<'_>, message: &str) {
     let _ = env.throw_new("java/lang/IllegalStateException", message);
+}
+
+/// The Android document picker copies the selected stream to an app-private file.
+#[no_mangle]
+pub extern "system" fn Java_com_n67sim_emulator_NativeBridge_nativeImportSystem(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    source: JString<'_>,
+    destination: JString<'_>,
+    reference: JString<'_>,
+) {
+    let result = (|| -> Result<(), String> {
+        let source = String::from(env.get_string(&source).map_err(|e| e.to_string())?);
+        let destination = String::from(env.get_string(&destination).map_err(|e| e.to_string())?);
+        let reference = String::from(env.get_string(&reference).map_err(|e| e.to_string())?);
+        let base = (!reference.is_empty()).then(|| std::path::Path::new(&reference));
+        n67_core::extract::install_system(source.as_ref(), destination.as_ref(), base)
+    })();
+    if let Err(message) = result {
+        user_error(&mut env, &message);
+    }
 }
 
 /// Start an engine. `root` is an absolute path to an exploded app directory
@@ -68,12 +80,8 @@ pub extern "system" fn Java_com_n67sim_emulator_NativeBridge_nativeStart(
             return Err(format!("missing font {}", font.display()));
         }
         let nand_image = nand::create_file_source(&system, &root)?;
-        let unicorn = find_unicorn(&root).ok_or_else(|| {
-            format!("missing libunicorn.so under {}", root.display())
-        })?;
         let mut session = Session {
             engine: Engine::new(EngineConfig {
-                unicorn_dll: unicorn,
                 firmware_bin: firmware,
                 imported_ap: None,
                 nand_image,

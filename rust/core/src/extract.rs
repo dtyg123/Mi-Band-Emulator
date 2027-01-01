@@ -7,6 +7,31 @@ use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
 
 const EXPECTED_MD5: &str = "0bbe5fcaf94970bb5f23d2832adf07b2";
+const BASE_BYTES: u64 = 50_302_103;
+
+pub fn has_system(guest: &Path) -> bool {
+    guest.join("data/ota/app/vela_ap.bin").is_file()
+        && guest.join("system/font/MiSans-Medium.ttf").is_file()
+}
+
+/// Install into a fresh directory. Only allow alternate layouts with an existing reference.
+pub fn install_system(firmware: &Path, guest: &Path, reference: Option<&Path>) -> Result<(), String> {
+    if guest.exists() {
+        return Err(format!("已有目录 {}，请先备份并移走不完整的资源", guest.display()));
+    }
+    let staging = guest.with_file_name(format!(".guest-import-{}", std::process::id()));
+    fs::create_dir(&staging).map_err(|e| format!("无法创建系统临时目录：{e}"))?;
+    let result = extract_checked(firmware, &staging, reference).and_then(|()| {
+        if !has_system(&staging) {
+            return Err("系统包缺少 AP 或字体资源".into());
+        }
+        fs::rename(&staging, guest).map_err(|e| format!("无法保存系统资源：{e}"))
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir_all(staging);
+    }
+    result
+}
 
 /// Extract firmware.bin into ./guest, matching extract.py's no-argument CLI.
 pub fn extract() -> Result<(), String> {
@@ -15,13 +40,26 @@ pub fn extract() -> Result<(), String> {
 
 /// Path-parameterized form used by the demo and verification tests.
 pub fn extract_to(firmware: &Path, guest_dir: &Path) -> Result<(), String> {
-    let data = fs::read(firmware).map_err(|e| format!("read {}: {e}", firmware.display()))?;
-    let digest = Md5::digest(&data);
-    if format!("{digest:x}") != EXPECTED_MD5 {
-        return Err("Expected N67CN 3.1.175".to_string());
-    }
+    extract_checked(firmware, guest_dir, None)
+}
 
-    unpack(&data, guest_dir, false)
+fn extract_checked(firmware: &Path, guest_dir: &Path, reference: Option<&Path>) -> Result<(), String> {
+    let file = fs::File::open(firmware).map_err(|e| format!("无法打开 {}：{e}", firmware.display()))?;
+    let limit = if reference.is_some() { 128 * 1024 * 1024 } else { BASE_BYTES };
+    let mut data = Vec::new();
+    file.take(limit + 1).read_to_end(&mut data).map_err(|e| format!("读取系统包失败：{e}"))?;
+    if data.len() as u64 == BASE_BYTES && format!("{:x}", Md5::digest(&data)) == EXPECTED_MD5 {
+        return unpack(&data, guest_dir, false);
+    }
+    let Some(base) = reference.filter(|base| has_system(base)) else {
+        return Err("请选择 N67CN 3.1.175 完整系统 .bin，单独的 AP、表盘或其他版本无法作为基础系统".into());
+    };
+    if data.len() as u64 > limit { return Err("系统文件超过 128 MiB".into()); }
+    // An alternate package may provide only system resources and the AP, never user data.
+    unpack(&data, guest_dir, true)?;
+    let read_ap = |dir: &Path| fs::read(dir.join("data/ota/app/vela_ap.bin"))
+        .map_err(|e| format!("无法读取系统包中的 AP：{e}"));
+    crate::import::compatible(&read_ap(guest_dir)?, &read_ap(base)?)
 }
 
 pub fn unpack(data: &[u8], guest_dir: &Path, imported: bool) -> Result<(), String> {
@@ -219,4 +257,26 @@ fn path_is_relative_to(path: &Path, root: &Path) -> bool {
 
 fn os_string_eq_ignore_case(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
     left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_system_does_not_create_or_replace_guest() {
+        let root = std::env::temp_dir().join(format!("n67-base-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let bin = root.join("系统.BIN");
+        let guest = root.join("guest");
+        fs::write(&bin, b"`ZZ~truncated").unwrap();
+        assert!(install_system(&bin, &guest, None).unwrap_err().contains("完整系统"));
+        assert!(!guest.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::create_dir(&guest).unwrap();
+        fs::write(guest.join("keep"), b"original").unwrap();
+        assert!(install_system(&bin, &guest, None).is_err());
+        assert_eq!(fs::read(guest.join("keep")).unwrap(), b"original");
+        fs::remove_dir_all(root).unwrap();
+    }
 }

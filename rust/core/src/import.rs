@@ -66,6 +66,13 @@ fn verify_romfs(
 }
 
 pub struct Session(PathBuf);
+impl Session {
+    pub fn image(&self) -> Result<Image, String> {
+        let ap = fs::read(self.0.join(AP)).map_err(|e| format!("读取导入的系统失败：{e}"))?;
+        Ok(Image { system: self.0.join("system"), ap: Some(ap), resource: None })
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -164,7 +171,7 @@ const SITES: &[usize] = &[
     0xc24e53c,
 ];
 
-fn compatible(ap: &[u8], reference: &[u8]) -> Result<(), String> {
+pub(crate) fn compatible(ap: &[u8], reference: &[u8]) -> Result<(), String> {
     if ap.len() > 0x1f80000 || ap.get(100..104) != Some(&(BASE as u32 + 21).to_le_bytes()[..]) {
         return Err("需要 N67CN AP 镜像或完整系统包，入口地址或大小不符".into());
     }

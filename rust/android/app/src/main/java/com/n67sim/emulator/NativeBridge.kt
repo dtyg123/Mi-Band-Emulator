@@ -14,6 +14,8 @@ object NativeBridge {
     /** 启动引擎。返回句柄（0 = 失败，已抛异常）。 */
     external fun nativeStart(root: String): Long
 
+    external fun nativeImportSystem(source: String, guest: String, reference: String)
+
     // 与 Rust PowerState 对应；前三个值也可作为电源操作传给 nativePower。
     const val RUNNING = 0
     const val OFF = 1

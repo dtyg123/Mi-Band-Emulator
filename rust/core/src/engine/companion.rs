@@ -226,7 +226,7 @@ fn vigor(s: &EngineState, steps: u32) -> [u8; 24] {
     event
 }
 
-pub(super) fn configure(uc: &mut Unicorn, ud: *mut c_void) {
+pub(super) fn configure(uc: &mut Cpu, ud: *mut c_void) {
     must_write(uc, INSTANCE, &0u32.to_le_bytes());
     for address in [READ_BOOL, FIND_DESTROY, LOAD_STEPS, PROFILE_READY, FIND_RESUME,
         FIND_PRIORITY, FIND_RESULT, FIND_VIBRATE, TASK_START, TASK_FINISH] {
@@ -234,7 +234,7 @@ pub(super) fn configure(uc: &mut Unicorn, ud: *mut c_void) {
     }
 }
 
-unsafe extern "C" fn observe(_: UcHandle, address: u64, _: u32, data: *mut c_void) {
+unsafe extern "C" fn observe(_: CpuHandle, address: u64, _: u32, data: *mut c_void) {
     let Some(s) = data.cast::<EngineState>().as_mut() else { return };
     match address {
         READ_BOOL => {

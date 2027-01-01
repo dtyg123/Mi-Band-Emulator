@@ -15,7 +15,7 @@ const TOUCH_GESTURE: usize = 0x1068a0;
 const TOUCH_RETURN: u64 = 0x3000_ffe0;
 const LCD_DONE: u64 = 0xc4b7325;
 
-pub(super) fn configure(uc: &mut Unicorn, ud: *mut c_void, tp: &mut HashMap<u64, Vec<u8>>) {
+pub(super) fn configure(uc: &mut Cpu, ud: *mut c_void, tp: &mut HashMap<u64, Vec<u8>>) {
     // VG Lite waits for these idle bits after reset (RAM code 0x2ba2d0).
     // Without them MiWear never reaches its event loop to feed the watchdog.
     must_write_u32(uc, 0x4022_0004, 0xb05);
@@ -47,7 +47,7 @@ pub(super) fn configure(uc: &mut Unicorn, ud: *mut c_void, tp: &mut HashMap<u64,
 
 // The ESD check submits I2C messages directly, outside the usual touch
 // helpers. Handle only single transfers to this controller on its own bus.
-unsafe extern "C" fn touch_i2c(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
+unsafe extern "C" fn touch_i2c(_: CpuHandle, _: u64, _: u32, ud: *mut c_void) {
     let s = &mut *ud.cast::<EngineState>();
     if s.ops.reg_read(reg::R0) != 0x200c7e6c || s.ops.reg_read(reg::R2) != 1 { return; }
     let mut message = [0; 16];
@@ -77,7 +77,7 @@ fn clip_area(mut clip: [i32; 4], area: [i32; 4]) -> Option<[i32; 4]> {
 
 // The SW unit doesn't apply VG Lite's layer matrix. Its task clip must fit
 // the allocated layer, including scaled layers in the setup animation.
-unsafe extern "C" fn clip_sw(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
+unsafe extern "C" fn clip_sw(_: CpuHandle, _: u64, _: u32, ud: *mut c_void) {
     let s = &*ud.cast::<EngineState>();
     let clip_ptr = s.ops.reg_read(reg::R6) + 0x38;
     let layer = s.ops.reg_read(reg::R5);
@@ -98,13 +98,13 @@ unsafe extern "C" fn clip_sw(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
 
 // lv_freetype_font_create: use the firmware's bitmap renderer. The outline
 // callbacks are only registered by the hardware draw unit.
-unsafe extern "C" fn bitmap_font(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
+unsafe extern "C" fn bitmap_font(_: CpuHandle, _: u64, _: u32, ud: *mut c_void) {
     let s = &*ud.cast::<EngineState>();
     s.ops.reg_write(reg::R1, 0);
 }
 
 // Leave LVGL's SW unit registered as the sole drawing backend.
-unsafe extern "C" fn software_draw(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
+unsafe extern "C" fn software_draw(_: CpuHandle, _: u64, _: u32, ud: *mut c_void) {
     let s = &*ud.cast::<EngineState>();
     s.ops.reg_write(reg::R0, 0);
     s.ops.reg_write(reg::PC, s.ops.reg_read(reg::LR));
@@ -112,7 +112,7 @@ unsafe extern "C" fn software_draw(_: UcHandle, _: u64, _: u32, ud: *mut c_void)
 
 // Consume the primary plane synchronously. Without a panel IRQ the NuttX
 // pan queue fills up and the next FBIO_WAITFORVSYNC sleeps indefinitely.
-unsafe extern "C" fn pan_display(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
+unsafe extern "C" fn pan_display(_: CpuHandle, _: u64, _: u32, ud: *mut c_void) {
     let s = &mut *ud.cast::<EngineState>();
     if s.ops.reg_read(reg::LR) != 0xc1af46f { return; }
     let mut plane = [0; 28];
@@ -125,7 +125,7 @@ unsafe extern "C" fn pan_display(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
     }
 }
 
-unsafe extern "C" fn lcd_copy(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
+unsafe extern "C" fn lcd_copy(_: CpuHandle, _: u64, _: u32, ud: *mut c_void) {
     let s = &mut *ud.cast::<EngineState>();
     if s.ops.reg_read(reg::LR) != 0xc4b78fb { return; }
     let dst = s.ops.reg_read(reg::R0);
@@ -143,7 +143,7 @@ unsafe extern "C" fn lcd_copy(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
     s.ops.reg_write(reg::PC, LCD_DONE);
 }
 
-unsafe extern "C" fn temperature(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
+unsafe extern "C" fn temperature(_: CpuHandle, _: u64, _: u32, ud: *mut c_void) {
     let s = &mut *ud.cast::<EngineState>();
     s.ops.reg_write(reg::S0, 25f32.to_bits() as u64);
     s.ops.reg_write(reg::PC, s.ops.reg_read(reg::LR));
@@ -221,7 +221,7 @@ pub(super) fn switch(s: &mut EngineState, op: u32, save: u64, next: u64) {
     restore(s, if op == 1 { save } else { next });
 }
 
-unsafe extern "C" fn idle(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
+unsafe extern "C" fn idle(_: CpuHandle, _: u64, _: u32, ud: *mut c_void) {
     let s = &mut *ud.cast::<EngineState>();
     // zinitix_interrupt schedules the controller's own work item. Do not
     // queue it twice while the driver is waiting for a work-queue slot.
@@ -262,7 +262,7 @@ unsafe extern "C" fn idle(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
     s.ops.reg_write(reg::PC, 0xc19bb8d);
 }
 
-unsafe extern "C" fn finish(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
+unsafe extern "C" fn finish(_: CpuHandle, _: u64, _: u32, ud: *mut c_void) {
     let s = &mut *ud.cast::<EngineState>();
     let ActiveState::Scheduled(prev) = s.active else { return; };
     let ptr = s.ops.reg_read(reg::R0);
@@ -271,7 +271,7 @@ unsafe extern "C" fn finish(_: UcHandle, _: u64, _: u32, ud: *mut c_void) {
     restore(s, ptr);
 }
 
-unsafe extern "C" fn emit(_: UcHandle, addr: u64, _: u32, ud: *mut c_void) {
+unsafe extern "C" fn emit(_: CpuHandle, addr: u64, _: u32, ud: *mut c_void) {
     let s = &mut *ud.cast::<EngineState>();
     if s.log.len() >= 4 * 1024 * 1024 { return; }
     let arg = s.ops.reg_read(reg::R1);

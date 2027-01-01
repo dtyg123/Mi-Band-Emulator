@@ -27,25 +27,24 @@ jobs:
             target: x86_64-pc-windows-msvc
             crate: n67sim
             executable: n67sim.exe
-            artifact: desktop-windows-x64
+            extension: zip
           - platform: linux-x64
             os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             crate: n67sim
             executable: n67sim
-            artifact: desktop-linux-x64
+            extension: tar.gz
           - platform: macos-arm64
             os: macos-15
             target: aarch64-apple-darwin
             crate: n67sim
             executable: n67sim
-            artifact: desktop-macos-arm64
+            extension: tar.gz
           - platform: android-arm64
             os: ubuntu-24.04
             target: aarch64-linux-android
             crate: n67-android
-            executable: libn67_android.so
-            artifact: android-arm64
+            extension: apk
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
@@ -57,7 +56,7 @@ jobs:
       - name: Check build scripts
         if: matrix.platform == 'linux-x64'
         run: |
-          for script in rust/build-*.sh; do
+          for script in rust/build-*.sh rust/ci-apk.sh; do
             bash -n "$script"
           done
 
@@ -140,11 +139,12 @@ jobs:
           accept-android-sdk-licenses: true
           packages: platform-tools
 
-      - name: Install Android NDK
+      - name: Install Android NDK and isolate Cargo output
         if: matrix.crate == 'n67-android'
         shell: bash
         run: |
           sdkmanager "ndk;28.2.13676358"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/n67-android-target" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
       - name: Build release target
@@ -156,49 +156,30 @@ jobs:
             bash rust/build-desktop.sh
           fi
 
-      - name: Prepare optional private Android runtime
-        if: matrix.crate == 'n67-android' && github.event_name != 'pull_request'
-        id: runtime
-        shell: bash
-        env:
-          N67_ANDROID_GUEST_URL: ${{ secrets.N67_ANDROID_GUEST_URL }}
-          N67_ANDROID_UNICORN_URL: ${{ secrets.N67_ANDROID_UNICORN_URL }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${N67_ANDROID_GUEST_URL:-}" || -z "${N67_ANDROID_UNICORN_URL:-}" ]]; then
-            echo 'ready=false' >> "$GITHUB_OUTPUT"
-            echo 'Android APK skipped: licensed guest and Unicorn URLs were not configured.'
-            exit 0
-          fi
-          mkdir -p rust/vendor/arm64-v8a "$RUNNER_TEMP/n67-runtime"
-          curl --fail --location --silent --show-error "$N67_ANDROID_GUEST_URL" -o "$RUNNER_TEMP/n67-runtime/guest.tar.gz"
-          tar -xzf "$RUNNER_TEMP/n67-runtime/guest.tar.gz" -C "$RUNNER_TEMP/n67-runtime" -- guest
-          mv "$RUNNER_TEMP/n67-runtime/guest" guest
-          curl --fail --location --silent --show-error "$N67_ANDROID_UNICORN_URL" -o rust/vendor/arm64-v8a/libunicorn.so
-          echo 'ready=true' >> "$GITHUB_OUTPUT"
-
       - name: Install Android SDK for APK
-        if: steps.runtime.outputs.ready == 'true'
+        if: matrix.crate == 'n67-android'
         run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
 
       - name: Set up Gradle
-        if: steps.runtime.outputs.ready == 'true'
+        if: matrix.crate == 'n67-android'
         uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: "9.5.1"
 
       - name: Build Android APK
-        if: steps.runtime.outputs.ready == 'true'
+        id: apk
+        if: matrix.crate == 'n67-android'
         shell: bash
         run: |
           bash rust/build-apk.sh --skip-rust --release
-          test -s rust/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          mkdir -p package
+          bash rust/ci-apk.sh "package/mi-band-emulator-$PLATFORM.apk"
 
-      - name: Package release
+      - name: Package desktop files
+        if: matrix.crate == 'n67sim'
         shell: bash
         env:
           EXECUTABLE: ${{ matrix.executable }}
-          PUBLISH_APK: ${{ steps.runtime.outputs.ready == 'true' && vars.N67_PUBLISH_APK == 'true' }}
         run: |
           set -euo pipefail
           package="package/$PLATFORM"
@@ -207,9 +188,6 @@ jobs:
           for file in README.md LICENSE THIRD_PARTY.md; do
             cp "$file" "$package/"
           done
-          if [[ "$PUBLISH_APK" == 'true' ]]; then
-            cp rust/android/app/build/outputs/apk/release/app-release-unsigned.apk "$package/"
-          fi
           if [[ "$RUNNER_OS" != 'Windows' ]]; then
             tar -C "$package" -czf "package/mi-band-emulator-$PLATFORM.tar.gz" .
           fi
@@ -219,34 +197,48 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path "package/$env:PLATFORM/*" -DestinationPath "package/mi-band-emulator-$env:PLATFORM.zip"
 
-      - name: Upload release artifact
-        uses: actions/upload-artifact@v6
+      - name: Upload build files
+        id: upload
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
-          path: package/mi-band-emulator-${{ matrix.platform }}.*
+          # Raw uploads use the single input file's basename as the artifact name.
+          path: ${{ steps.apk.outputs.path || format('package/mi-band-emulator-{0}.{1}', matrix.platform, matrix.extension) }}
+          archive: false
           if-no-files-found: error
+
+      - name: 下载本次构建
+        shell: bash
+        run: |
+          echo '### [下载 ${{ matrix.platform }} 构建文件](${{ steps.upload.outputs.artifact-url }})' >> "$GITHUB_STEP_SUMMARY"
+          echo '首次使用请导入自己的 N67CN 3.1.175 完整系统 .bin。' >> "$GITHUB_STEP_SUMMARY"
 
   release:
     name: 发布 GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
+          pattern: mi-band-emulator-*
           path: release-assets
           merge-multiple: true
+          skip-decompress: true
 
       - name: Create release and upload artifacts
         uses: softprops/action-gh-release@v2
         with:
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            本版本由 GitHub Actions 构建，包含 Windows x64、Linux x64、macOS ARM64 桌面归档和 Android ARM64 原生库。
-            Android 归档仅在维护者确认运行资源可再分发并启用 APK 上传后才包含未签名 APK。
+            本版本包含 Windows x64、Linux x64、macOS ARM64 桌面归档和 Android ARM64 未签名 APK。请自行准备 N67CN 3.1.175 完整系统 .bin。
           files: |
-            release-assets/*.zip
-            release-assets/*.tar.gz
+            release-assets/mi-band-emulator-windows-x64.zip
+            release-assets/mi-band-emulator-linux-x64.tar.gz
+            release-assets/mi-band-emulator-macos-arm64.tar.gz
+            release-assets/mi-band-emulator-android-arm64-unsigned.apk

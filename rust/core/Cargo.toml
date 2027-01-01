@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-libloading = "0.9"
 ab_glyph = "0.2"
 crc32fast = "1.4"
 md-5 = "0.10"
