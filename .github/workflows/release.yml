@@ -2,9 +2,16 @@ name: Build release
 
 on:
   pull_request:
+    paths-ignore: &docs
+      - 'docs/**'
+      - '**/*.md'
+      - '**/*.mdx'
+      - '**/*.rst'
+      - '**/*.adoc'
   push:
     branches:
       - main
+    paths-ignore: *docs
     tags:
       - "v*"
   workflow_dispatch:
