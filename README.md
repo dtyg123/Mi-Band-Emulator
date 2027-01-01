@@ -165,7 +165,7 @@ git push origin v0.1.0
 
 [![贡献者](assets/contributors.svg)](https://github.com/dtyg123/Mi-Band-Emulator/graphs/contributors)
 
-本图由 [`.github/workflows/readme-stats.yml`](.github/workflows/readme-stats.yml) 每小时自动重新生成，有变化时自动提交，数据取自 GitHub API；也可以手动运行该工作流立即刷新。贡献者按 GitHub 默认顺序（提交次数从多到少）排列，最多展示前 100 位，图底部标注贡献者总数。
+本图由 [`.github/workflows/readme-stats.yml`](.github/workflows/readme-stats.yml) 每小时自动重新生成，有变化时自动提交，数据取自 GitHub API；也可以手动运行该工作流立即刷新。贡献者按 GitHub 默认顺序（提交次数从多到少）排列，最多展示前 98 位（7 列排满 14 行），图底部标注贡献者总数。
 
 ## Star 星图
 

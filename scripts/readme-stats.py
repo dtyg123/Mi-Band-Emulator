@@ -32,7 +32,8 @@ FONT = (
 # 图表宽度保持一致，README 中纵向排列时左右对齐。
 CHART_W = 768
 
-MAX_CONTRIBUTORS = 100
+# 7 列 × 14 行刚好排满，取 98 位让最后一行不留缺口。
+MAX_CONTRIBUTORS = 98
 TILE_W = 96
 TILE_GAP = 10
 TILE_H = 104
@@ -110,12 +111,12 @@ def fetch_star_dates(repo: str, token: str | None, total: int) -> tuple[list[dt.
 
 
 def fetch_contributors(repo: str, token: str | None) -> list[dict]:
-    """按 GitHub 默认排序（提交次数从多到少）返回前 100 位贡献者。"""
+    """按 GitHub 默认排序（提交次数从多到少）返回前 98 位贡献者。"""
     return request(f"{API}/repos/{repo}/contributors?per_page={MAX_CONTRIBUTORS}&anon=0", token) or []
 
 
 def fetch_contributor_total(repo: str, token: str | None) -> int:
-    """通过分页头统计贡献者总数，不受只展示前 100 位的限制。"""
+    """通过分页头统计贡献者总数，不受只展示前 98 位的限制。"""
     payload, headers = request(f"{API}/repos/{repo}/contributors?per_page=1&anon=0", token, with_headers=True)
     items = payload or []
     if not items:
