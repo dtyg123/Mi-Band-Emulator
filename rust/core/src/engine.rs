@@ -556,7 +556,7 @@ impl Engine {
         let ram = vec![0u8; RAM_SIZE].into_boxed_slice();
 
         let mut unicorn = catch_unwind(|| Unicorn::open(&cfg.unicorn_dll))
-            .map_err(|p| format!("loading unicorn.dll: {}", panic_message(p)))?;
+            .map_err(|p| format!("loading Unicorn library: {}", panic_message(p)))?;
         catch_unwind(AssertUnwindSafe(|| {
             unicorn.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M33)
         }))

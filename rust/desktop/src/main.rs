@@ -121,16 +121,30 @@ fn ensure_guest(root: &Path) -> Result<(), String> {
     extract::extract_to(&firmware, &root.join("guest"))
 }
 
-fn find_unicorn_dll(root: &Path) -> Option<PathBuf> {
+fn unicorn_library_names() -> &'static [&'static str] {
+    #[cfg(windows)]
+    { &["unicorn.dll"] }
+    #[cfg(target_os = "macos")]
+    { &["libunicorn.dylib", "libunicorn.so"] }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    { &["libunicorn.so"] }
+    #[cfg(not(any(windows, unix)))]
+    { &["unicorn"] }
+}
+
+fn find_unicorn_library(root: &Path) -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
-    [
-        exe_dir.join("unicorn.dll"),
-        root.join("rust").join("runtime").join("unicorn.dll"),
-        root.join("unicorn.dll"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
+    let mut candidates = Vec::new();
+    if let Some(path) = env::var_os("N67_UNICORN") {
+        candidates.push(PathBuf::from(path));
+    }
+    for directory in [exe_dir.to_path_buf(), root.join("rust").join("runtime"), root.to_owned()] {
+        for name in unicorn_library_names() {
+            candidates.push(directory.join(name));
+        }
+    }
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 // The list of compatible saves and the board must refer to identical AP bytes.
@@ -241,12 +255,14 @@ fn create_engine(root: &Path, image: import::Image, log_path: Option<PathBuf>) -
     };
     println!("NAND 镜像: {} 字节（按页读取）", nand_image.len());
 
-    let dll = find_unicorn_dll(root)
-        .ok_or_else(|| "未找到 unicorn.dll，请将 64 位 Unicorn 2 运行库放在 n67sim.exe 旁".to_string())?;
-    println!("Unicorn: {}", dll.display());
+    let library = find_unicorn_library(root).ok_or_else(|| format!(
+        "未找到 Unicorn 运行库（{}），请将对应平台的动态库放在程序旁，或设置 N67_UNICORN",
+        unicorn_library_names().join(", ")
+    ))?;
+    println!("Unicorn: {}", library.display());
 
     Engine::new(EngineConfig {
-        unicorn_dll: dll,
+        unicorn_dll: library,
         firmware_bin: firmware,
         imported_ap: image.ap,
         nand_image,

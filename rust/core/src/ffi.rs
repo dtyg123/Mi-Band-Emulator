@@ -1,7 +1,7 @@
 //! Typed FFI bindings for Unicorn, loaded at runtime from a prebuilt shared
-//! library (`unicorn.dll` on Windows) via libloading. Keeping the C core as a
-//! runtime dependency means no C toolchain is required to build, and the
-//! library simply travels next to the executable.
+//! library (`unicorn.dll`, `libunicorn.so` or `libunicorn.dylib`) via
+//! libloading. Keeping the C core as a runtime dependency means no C toolchain
+//! is required to build, and the library simply travels next to the executable.
 
 use libloading::Library;
 use std::ffi::{c_void, CStr};

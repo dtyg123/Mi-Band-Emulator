@@ -182,7 +182,9 @@ fn pick_file() -> Result<Option<PathBuf>, String> {
 
 #[cfg(not(windows))]
 fn pick_file() -> Result<Option<PathBuf>, String> {
-    Err("请将安装包拖入模拟器窗口".into())
+    Ok(rfd::FileDialog::new()
+        .add_filter("快应用与表盘", &["rpk", "face", "bin"])
+        .pick_file())
 }
 
 #[cfg(test)]

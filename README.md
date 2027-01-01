@@ -8,6 +8,8 @@
 | --- | --- | --- |
 | Windows x64 | N67CN 3.1.175 | 触摸、多标签、存档、模拟连接、运动数据、时间、电源、应用与表盘安装、文件管理 |
 | Windows x64 | P67CN 3.101.042 | 启动、画面、触摸与电源控制。仍需 N67CN 基础资源。 |
+| Linux x64 | N67CN 3.1.175 | 与桌面 Rust 核心相同；需要 XDG 文件对话框环境和 Linux Unicorn 运行库 |
+| macOS ARM64 | N67CN 3.1.175 | 与桌面 Rust 核心相同；需要 macOS Unicorn 运行库 |
 | Android ARM64 | N67CN 3.1.175 | 触摸、模拟配对、步数与目标同步、查找手环、重启和关机。尚未完成真机验证。 |
 
 ## 在 Windows 上构建
@@ -23,11 +25,31 @@ cargo test --locked --release --manifest-path .\rust\Cargo.toml
 
 可执行文件位于 `rust\target\release\n67sim.exe`。也可用 `pwsh -File .\rust\build-local.ps1` 构建，添加 `-Test` 运行测试。
 
+## 在 Linux 和 macOS 上构建
+
+Linux 需要 Rust stable、`pkg-config`、`libdbus-1-dev` 和可用的 XDG Desktop Portal；macOS 需要 Rust stable 和 Xcode Command Line Tools。两个平台都需要能被当前用户取得的 Unicorn 运行库：Linux 使用 `libunicorn.so`，macOS 优先使用 `libunicorn.dylib`，也接受 `libunicorn.so`。
+
+```bash
+git clone https://github.com/dtyg123/Mi-Band-Emulator.git
+cd Mi-Band-Emulator
+bash ./rust/build-desktop.sh
+bash ./rust/build-desktop.sh --test
+```
+
+输出位于 `rust/target/<平台目标>/release/`。程序会依次查找程序旁、`rust/runtime/` 和仓库根目录中的平台动态库，也可以显式指定：
+
+```bash
+export N67_UNICORN="$HOME/lib/libunicorn.so"       # Linux
+export N67_UNICORN="$HOME/lib/libunicorn.dylib"    # macOS
+```
+
+Linux 和 macOS 使用原生文件对话框选择安装包、导入文件和导出文件；窗口环境需要提供 XDG Desktop Portal。拖入安装包仍然可以作为备用方式。
+
 ## 首次启动
 
-1. 准备 [Unicorn Engine](https://github.com/unicorn-engine/unicorn) 的 Windows x64 运行库，已验证版本为 2.1.4。将 `unicorn.dll` 放在 `n67sim.exe` 旁。也可放在仓库根目录的 `rust\runtime\` 中。
+1. 准备 [Unicorn Engine](https://github.com/unicorn-engine/unicorn) 的对应平台运行库，已验证版本为 2.1.4。Windows 将 `unicorn.dll`、Linux 将 `libunicorn.so`、macOS 将 `libunicorn.dylib` 放在 `n67sim` 旁。也可放在仓库根目录的 `rust/runtime/` 中。
 2. 把 **N67CN 3.1.175 完整系统镜像**放在仓库根目录并命名为 `firmware.bin`。启动器会检查版本并解包到 `guest\`。如已有对应版本的完整 `guest\`，可直接使用该目录，跳过解包。
-3. 从仓库根目录运行 `.\rust\target\release\n67sim.exe`，选择临时运行或存档，点击“开机”。首次使用时在手环上选择语言，进入“连接设备”，按 **F6** 点击“发起模拟配对”，再在手环上点击“立即体验”。
+3. 从仓库根目录运行 `rust/target/release/n67sim`（Windows 为 `rust\target\release\n67sim.exe`），选择临时运行或存档，点击“开机”。首次使用时在手环上选择语言，进入“连接设备”，按 **F6** 点击“发起模拟配对”，再在手环上点击“立即体验”。
 
 `firmware.bin` 是基础系统包。单独的 `vela_ap.bin` 只包含应用处理器镜像，无法替代系统资源。启动器从工作目录和程序所在目录向上查找 `guest\` 或 `firmware.bin`。如有多个版本，请从对应的资源目录启动。
 
@@ -37,9 +59,9 @@ Mi-Band-Emulator/
 ├── guest/                           # 解包后生成，保留完整目录
 │   ├── data/ota/app/vela_ap.bin
 │   └── system/font/MiSans-Medium.ttf
-└── rust/target/release/
-    ├── n67sim.exe
-    └── unicorn.dll
+└── rust/target/<平台>/release/
+    ├── n67sim                       # Windows 为 n67sim.exe
+    └── Unicorn 动态库               # Windows: unicorn.dll；Linux: libunicorn.so；macOS: libunicorn.dylib
 ```
 
 ### 载入 P67CN
@@ -76,7 +98,7 @@ $env:N67_SAVE_DIR = Join-Path $HOME 'MiBandSaves'
 
 已配对的 N67CN 默认跳过开机动画。设置 `$env:N67_SKIP_BOOT = '0'` 后重新启动，可查看原始开机过程。
 
-## 在 Windows 上构建 Android 版
+## 构建 Android 版
 
 准备 JDK 17、Gradle 9.5.1（`gradle.bat` 在 `PATH` 中）、Android SDK 37、Build Tools 36.0.0 和 NDK 28.2。设置 `JAVA_HOME`、`ANDROID_HOME` 和 `ANDROID_NDK_HOME`。APK 面向 ARM64，最低 Android API 24。
 
@@ -90,11 +112,19 @@ pwsh -File .\rust\build-android.ps1 -Check
 pwsh -File .\rust\build-apk.ps1
 ```
 
+Linux 和 macOS 可使用等价脚本：
+
+```bash
+rustup target add aarch64-linux-android
+bash ./rust/build-android.sh
+bash ./rust/build-apk.sh
+```
+
 `-Check` 只检查 Rust JNI 工程，无需固件和 Unicorn 库。打包脚本会编译原生库并调用 Gradle。调试包输出到 `rust\android\app\build\outputs\apk\debug\app-debug.apk`。`-Release` 生成未签名的发布包，签名材料由使用者自行管理。
 
 ## 测试与源码
 
-常规测试自动跳过两项需要真实开机图片和内置表盘的测试。准备好 `guest\` 后可运行完整测试。P67 回归脚本分别检查 BIN 和 ZIP 的首帧、看门狗、执行进度和退出状态，需要图形桌面及 PowerShell 7.2 或更新版本。脚本使用独立工作目录，请将 `unicorn.dll` 放在 EXE 旁。
+常规测试自动跳过两项需要真实开机图片和内置表盘的测试。准备好 `guest\` 后可运行完整测试。P67 回归脚本分别检查 BIN 和 ZIP 的首帧、看门狗、执行进度和退出状态，需要图形桌面及 PowerShell 7.2 或更新版本。脚本使用独立工作目录，请将对应平台的 Unicorn 动态库放在可执行文件旁。
 
 ```powershell
 cargo test --locked --release --manifest-path .\rust\Cargo.toml -- --include-ignored
@@ -106,6 +136,17 @@ pwsh -File .\rust\p67-smoke.ps1 -Bin .\p67\vela_ap.bin -Zip .\p67\update.zip
 | [`rust/core`](rust/core) | CPU 接口、固件加载、设备回调、NAND、显示与输入 |
 | [`rust/desktop`](rust/desktop) | Windows 窗口、标签、存档、安装和文件管理 |
 | [`rust/android`](rust/android) | JNI 桥接层和 Kotlin 应用 |
+
+## GitHub Actions 发行版
+
+`.github/workflows/release.yml` 会在 Pull Request 和手动运行时构建并测试 Windows x64、Linux x64、macOS ARM64 桌面程序，同时构建 Android ARM64 的 JNI 动态库。推送 `v*` 标签后，工作流会将这些归档发布到 GitHub Release：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+仓库不含固件、系统资源和 Unicorn 动态库，因此公开工作流默认只发布 Android JNI 动态库。若仓库管理员配置 `N67_ANDROID_GUEST_URL` 和 `N67_ANDROID_UNICORN_URL` 两个 Actions Secrets，工作流会在受控环境下载有权使用的资源并额外构建未签名 APK；前者应指向包含顶层 `guest/` 目录的 `.tar.gz`，后者应直接返回 ARM64 `libunicorn.so`。签名材料仍由发布者自行管理。
 
 ## 许可
 

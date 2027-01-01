@@ -689,8 +689,22 @@ fn choose(save: Option<&str>) -> Result<VecDeque<PathBuf>, String> {
 }
 
 #[cfg(not(windows))]
-fn choose(_: Option<&str>) -> Result<VecDeque<PathBuf>, String> {
-    Err("文件选择器仅支持 Windows".into())
+fn choose(save: Option<&str>) -> Result<VecDeque<PathBuf>, String> {
+    if let Some(name) = save {
+        Ok(rfd::FileDialog::new()
+            .add_filter("所有文件", &["*"])
+            .set_file_name(name)
+            .save_file()
+            .into_iter()
+            .collect())
+    } else {
+        Ok(rfd::FileDialog::new()
+            .add_filter("所有文件", &["*"])
+            .pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .collect())
+    }
 }
 
 #[cfg(test)]
