@@ -58,9 +58,9 @@ Android 构建结束后应以脚本输出的实际 APK 路径为准。Release �
 
 ### 云端构建
 
-`.github/workflows/release.yml` 使用同一份矩阵检查和构建 Windows x64、Linux x64、macOS ARM64 和 Android ARM64。四个平台均执行 `cargo check --locked`，桌面端额外运行 Release 模式测试，Linux 还会检查构建脚本语法。任一检查失败，所有平台都跳过发行构建和发布。
+`.github/workflows/release.yml` 使用同一份矩阵检查和构建 Windows x64、Linux x64、macOS ARM64 和 Android ARM64。四个平台均执行 `cargo check --locked`，桌面端额外运行 Release 模式测试，Linux 还会检查构建脚本语法。任一检查失败，所有平台都跳过发行构建和发布。Pull Request 只运行这组检查，不构建安装包。
 
-每个平台只上传一个原始文件：Windows 的 `.exe`、Linux 和 macOS 的无扩展名可执行文件、Android 的 `.apk`。修改工作流时，请确认从 Actions 下载后无需解压。Linux 和 macOS 下载后可能需要先用 `chmod +x` 赋予执行权限。
+推送 `main`、推送 `v*` 标签或手动运行工作流时，检查通过后才构建并上传安装包。每个平台只上传一个原始文件：Windows 的 `.exe`、Linux 和 macOS 的无扩展名可执行文件、Android 的 `.apk`。修改工作流时，请确认从 Actions 下载后无需解压。Linux 和 macOS 下载后可能需要先用 `chmod +x` 赋予执行权限。
 
 普通构建使用临时密钥签署 APK，首次启动由使用者导入自己的系统包。CI 不需要私有运行资源或下载地址。仅推送 `v*` 标签时发布正式 Release，其中 APK 仍需维护者签名。
 
@@ -95,7 +95,7 @@ Pull Request 标题应准确概括变更。正文建议包含：
 - 资源、权限或兼容性影响；
 - 已知问题和后续工作。
 
-Pull Request 和推送到 `main` 时，如果所有改动都在 `docs/` 下或属于 `.md`、`.mdx`、`.rst`、`.adoc` 文件，GitHub Actions 会跳过整轮 CI。只要还改动了其他文件，就必须通过 CI 才能合并。手动运行和推送 `v*` 标签不受这条规则影响。
+Pull Request 和推送到 `main` 时，如果所有改动都在 `docs/` 下、属于 `.md`、`.mdx`、`.rst`、`.adoc` 文件、属于 Issue 模板或只更新 `assets/` 下的统计图，GitHub Actions 会跳过整轮 CI。只要还改动了其他文件，就必须通过 CI 才能合并。手动运行和推送 `v*` 标签不受这条规则影响。
 
 桌面程序会在编译时嵌入 `THIRD_PARTY.md`。单独修改该文件后，新文本会随下一次构建生效。如需立即更新下载文件，可手动运行工作流。
 
