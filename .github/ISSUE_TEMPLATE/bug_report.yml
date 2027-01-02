@@ -1,0 +1,92 @@
+name: 问题反馈
+description: 模拟器运行异常、显示错误或功能不符合预期
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先阅读 [贡献指南](https://github.com/dtyg123/Mi-Band-Emulator/blob/main/CONTRIBUTING.md)。
+        请勿上传固件、`guest/`、存档、密钥或含个人信息的日志。安全问题请不要公开提交 Issue。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 发生了什么，出现在哪个界面或操作环节。
+      placeholder: 例如：进入某页面后画面出现乱码，切换标签后仍存在。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 选择 N67CN 3.1.175 系统并开机
+        2. 点击 ...
+        3. 观察 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 可以直接粘贴截图。截图里请遮掉个人信息。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 运行平台
+      options:
+        - Windows x64
+        - Linux x64
+        - macOS ARM64
+        - Android ARM64
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 程序版本
+      description: 下载所用的 Release 标签、Actions 构建时间或提交号。
+      placeholder: 例如：v0.1.0 / main 构建 2027-01-02 / 325cd8a
+    validations:
+      required: true
+
+  - type: input
+    id: firmware
+    attributes:
+      label: 固件版本
+      placeholder: 例如：N67CN 3.1.175 / P67CN 3.101.042
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志、截图或补充信息
+      description: 可选。日志请先去掉本机路径、设备标识等个人信息。
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 内容中不含固件、存档、密钥或可识别个人的信息
+          required: true
+        - label: 已搜索现有 Issue，没有重复反馈
+          required: true

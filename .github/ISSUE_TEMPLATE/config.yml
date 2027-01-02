@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 贡献指南
+    url: https://github.com/dtyg123/Mi-Band-Emulator/blob/main/CONTRIBUTING.md
+    about: 提交 Issue 或 Pull Request 前请先阅读。安全问题请按指南中的方式私下反馈，不要公开提交。
