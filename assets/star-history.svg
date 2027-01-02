@@ -1,41 +1,41 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="768" height="336" viewBox="0 0 768 336" role="img" aria-labelledby="star-title star-desc">
   <title id="star-title">Star 星图</title>
-  <desc id="star-desc">自 2027-01-01 建仓以来的累计 Star 走势，当前共 0 个 Star，更新于 2027-01-01。</desc>
+  <desc id="star-desc">自 2027-01-01 建仓以来的累计 Star 走势，当前共 0 个 Star，更新于 2027-01-02。</desc>
     <style>
       .t { font-family: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei',sans-serif; }
-      .bg { fill: transparent; }
-      .title { fill: #1f2328; font-family: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei',sans-serif; font-size: 15px; font-weight: 600; }
-      .muted { fill: #656d76; font-family: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei',sans-serif; font-size: 11px; }
-      .axis-label { fill: #656d76; font-family: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei',sans-serif; font-size: 10.5px; }
-      .grid { stroke: #d8dee4; stroke-width: 1; stroke-dasharray: 3 4; }
-      .axis { stroke: #d0d7de; stroke-width: 1; }
-      .line { fill: none; stroke: #0969da; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
-      .area-from { stop-color: #0969da; stop-opacity: 0.26; }
-      .area-to { stop-color: #0969da; stop-opacity: 0; }
-      .dot { fill: #0969da; }
-      .total { fill: #0969da; font-family: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei',sans-serif; font-size: 12px; font-weight: 600; }
-      .empty { fill: #8b949e; font-family: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei',sans-serif; font-size: 13px; }
+      .title{fill:#1f2328;font-size:15px;font-weight:600}
+      .muted{fill:#656d76;font-size:11px}
+      .axis-label{fill:#656d76;font-size:10.5px}
+      .grid{stroke:#d8dee4;stroke-width:1;stroke-dasharray:3 4}
+      .axis{stroke:#d0d7de;stroke-width:1}
+      .line{fill:none;stroke:#0969da;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+      .area-from{stop-color:#0969da;stop-opacity:.26}
+      .area-to{stop-color:#0969da;stop-opacity:0}
+      .dot{fill:#0969da}
+      .total{fill:#0969da;font-size:12px;font-weight:600}
+      .empty{fill:#8b949e;font-size:13px}
+      .bg{fill:transparent}
       @media (prefers-color-scheme: dark) {
-        .title { fill: #e6edf3; }
-        .muted { fill: #8b949e; }
-        .axis-label { fill: #8b949e; }
-        .grid { stroke: #21262d; }
-        .axis { stroke: #30363d; }
-        .line { stroke: #58a6ff; }
-        .area-from { stop-color: #58a6ff; stop-opacity: 0.28; }
-        .area-to { stop-color: #58a6ff; stop-opacity: 0; }
-        .dot { fill: #58a6ff; }
-        .total { fill: #58a6ff; }
-        .empty { fill: #6e7681; }
+        .title{fill:#e6edf3}
+        .muted,.axis-label{fill:#8b949e}
+        .grid{stroke:#21262d}
+        .axis{stroke:#30363d}
+        .line{stroke:#58a6ff}
+        .area-from{stop-color:#58a6ff;stop-opacity:.28}
+        .area-to{stop-color:#58a6ff;stop-opacity:0}
+        .dot{fill:#58a6ff}
+        .total{fill:#58a6ff}
+        .empty{fill:#6e7681}
       }
     </style>
 
   <defs><linearGradient id="star-area" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" class="area-from"/><stop offset="100%" class="area-to"/></linearGradient></defs>
   <rect class="bg" width="768" height="336"/>
   <text class="t total" x="744" y="30" text-anchor="end">0 Star</text>
-  <text class="t muted" x="744" y="326" text-anchor="end">更新于 2027-01-01</text>
+  <text class="t muted" x="744" y="326" text-anchor="end">更新于 2027-01-02</text>
   <line class="axis" x1="56" y1="290.0" x2="744" y2="290.0"/>
   <text class="t axis-label" x="46" y="293.5" text-anchor="end">0</text>
-  <text class="t axis-label" x="56.0" y="308" text-anchor="start">2027-01-01</text>
+  <text class="t axis-label" x="56.0" y="308" text-anchor="start">01-01</text>
+  <text class="t axis-label" x="744.0" y="308" text-anchor="end">01-02</text>
   <text class="t empty" x="400.0" y="173.0" text-anchor="middle">尚无 Star，等待第一颗星标</text>
 </svg>

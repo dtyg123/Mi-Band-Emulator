@@ -3,18 +3,18 @@
   <desc id="contrib-desc">仓库贡献者头像与昵称，共 2 人。</desc>
     <style>
       .t { font-family: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei',sans-serif; }
-      .bg { fill: transparent; }
-      .count { fill: #656d76; font-family: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei',sans-serif; font-size: 11px; }
-      .login { fill: #1f2328; font-family: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei',sans-serif; font-size: 12px; font-weight: 600; }
-      .ring { fill: none; stroke: #d0d7de; stroke-width: 1.5; }
-      .fallback { fill: #ddf4ff; }
-      .fallback-text { fill: #0969da; font-family: -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei',sans-serif; font-size: 22px; font-weight: 600; }
+      .bg{fill:transparent}
+      .count{fill:#656d76;font-size:11px}
+      .login{fill:#1f2328;font-size:12px;font-weight:600}
+      .ring{fill:none;stroke:#d0d7de;stroke-width:1.5}
+      .fallback{fill:#ddf4ff}
+      .fallback-text{fill:#0969da;font-size:22px;font-weight:600}
       @media (prefers-color-scheme: dark) {
-        .count { fill: #8b949e; }
-        .login { fill: #e6edf3; }
-        .ring { stroke: #30363d; }
-        .fallback { fill: #1c2d41; }
-        .fallback-text { fill: #58a6ff; }
+        .count{fill:#8b949e}
+        .login{fill:#e6edf3}
+        .ring{stroke:#30363d}
+        .fallback{fill:#1c2d41}
+        .fallback-text{fill:#58a6ff}
       }
     </style>
 
