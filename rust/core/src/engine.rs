@@ -66,8 +66,6 @@ mod companion;
 pub use companion::CompanionLink;
 mod install;
 pub mod files;
-#[cfg(windows)]
-mod resume;
 pub mod snapshot;
 mod zoom;
 pub use install::InstallStatus;
@@ -571,8 +569,6 @@ struct EngineState {
     setup_request: Option<u8>,
     companion: companion::Bridge,
     installer: install::Installer,
-    #[cfg(windows)]
-    resume_start: Option<Instant>,
     setup_saved: Option<[u32; 54]>,
     panel_lock: bool,
     ui_clock: Option<(Instant, u32)>,
@@ -846,10 +842,6 @@ impl Engine {
     fn step_inner(&mut self) -> Result<(), String> {
         if self.state.power == PowerState::Restarting {
             self.reset_board()?;
-        }
-        #[cfg(windows)]
-        if let Some(start) = self.state.resume_start {
-            self.resume_before_slice(start);
         }
         // Decide once per slice, outside the IRQ callback. The callback still
         // checks for a new display transfer or input before stopping the CPU.
@@ -1856,8 +1848,6 @@ impl EngineState {
             setup_request: None,
             companion: companion::Bridge::default(),
             installer: install::Installer::default(),
-            #[cfg(windows)]
-            resume_start: None,
             touch_work_pending: false,
             wake_pending: false,
             pointer,
@@ -2345,15 +2335,6 @@ unsafe fn configure(uc: &mut Cpu, state_ptr: *mut EngineState) {
     }
     let trace_cycle = std::env::var_os("N67_TRACE_CYCLE").is_some();
     if s.atomic_swap || trace_cycle {
-        // A cold boot loads the snapshot after attach. Decide whether the
-        // board is paired at the first slice, before executing guest code.
-        #[cfg(windows)]
-        if s.firmware.full_support() && !trace_cycle && std::env::var("N67_SKIP_BOOT").as_deref() != Ok("0") {
-            s.resume_start = Some(Instant::now());
-        } else {
-            track_fb_writes(uc, ud);
-        }
-        #[cfg(not(windows))]
         track_fb_writes(uc, ud);
     }
     if std::env::var("N67_FIX_PAN").as_deref() != Ok("0") {

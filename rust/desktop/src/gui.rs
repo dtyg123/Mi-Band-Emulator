@@ -46,9 +46,6 @@ const DEFAULT_WINDOW_H: f32 = 600.0;
 const TOOLBAR_W: f32 = 300.0;
 const REPAINT_AFTER: Duration = Duration::from_millis(33);
 const APP_CLEAR_GRACE: Duration = Duration::from_millis(140);
-// An unfamiliar firmware or a very dark face may never set install_ready.
-const RESUME_TIMEOUT: Duration = Duration::from_secs(12);
-
 // Ferry can clear the LCD while switching from the launcher to the first page.
 // Keep the last texture briefly, without delaying input or nonblank frames.
 fn defer_blank(tap: Option<Instant>, blank: Option<Instant>, now: Instant) -> bool {
@@ -104,8 +101,7 @@ pub enum GuiEvent {
     SaveAndClose,
     DiscardAndClose,
     Install(Arc<n67_core::package::Package>),
-    Files(n67_core::engine::files::Request),
-    CancelFileTransfer,
+    OpenFiles,
     Power(PowerAction),
     Link(n67_core::engine::CompanionLink),
     Steps(u32),
@@ -141,7 +137,7 @@ pub struct GuiHub {
     visible: Arc<AtomicBool>,
     feedback: Arc<Mutex<CompanionFeedback>>,
     install: Arc<Mutex<InstallStatus>>,
-    file_result: Arc<Mutex<Option<n67_core::engine::files::Response>>>,
+    file_error: Arc<Mutex<Option<String>>>,
     saves: Arc<Mutex<SaveFeedback>>,
     repaint_ctx: Arc<Mutex<Option<Context>>>,
 }
@@ -168,7 +164,7 @@ impl GuiHub {
                 visible: Arc::new(AtomicBool::new(true)),
                 feedback: Arc::default(),
                 install: Arc::default(),
-                file_result: Arc::default(),
+                file_error: Arc::default(),
                 saves: Arc::default(),
                 repaint_ctx: Arc::new(Mutex::new(None)),
             },
@@ -223,7 +219,7 @@ impl GuiHub {
         *self.frame.lock().unwrap() = FrameBuf::default();
         *self.feedback.lock().unwrap() = CompanionFeedback::default();
         *self.install.lock().unwrap() = InstallStatus::Idle;
-        self.file_result.lock().unwrap().take();
+        self.file_error.lock().unwrap().take();
         *self.saves.lock().unwrap() = SaveFeedback::default();
     }
 
@@ -281,23 +277,9 @@ impl GuiHub {
         self.feedback.lock().unwrap().battery
     }
 
-    pub fn finish_files(&self, result: n67_core::engine::files::Response) {
-        *self.file_result.lock().unwrap() = Some(result);
+    pub fn file_error(&self, error: String) {
+        *self.file_error.lock().unwrap() = Some(error);
         self.request_repaint();
-    }
-
-    pub(super) fn take_files(&self) -> Option<n67_core::engine::files::Response> {
-        self.file_result.lock().unwrap().take()
-    }
-
-    pub(super) fn submit_files(&self, request: n67_core::engine::files::Request) {
-        if self.events.send(GuiEvent::Files(request)).is_err() {
-            self.finish_files(Err("手环引擎已断开".into()));
-        }
-    }
-
-    pub(super) fn cancel_file_transfer(&self) {
-        let _ = self.events.send(GuiEvent::CancelFileTransfer);
     }
 
     pub fn set_install_status(&self, status: InstallStatus) {
@@ -417,11 +399,8 @@ struct SimulatorApp {
     companion: crate::companion::Companion,
     device: crate::companion::DeviceSettings,
     installer: crate::installer::Installer,
-    files: crate::files::Manager,
     hub: GuiHub,
     previous: Arc<Vec<u8>>,
-    skip_boot: bool,
-    waiting_for_ui: Option<Instant>,
     boot_fade: Option<BootFade>,
     scroll: Option<Scroll>,
     smooth: bool,
@@ -460,11 +439,8 @@ impl SimulatorApp {
             companion: Default::default(),
             device: Default::default(),
             installer: Default::default(),
-            files: Default::default(),
             hub,
             previous: Arc::default(),
-            skip_boot: std::env::var("N67_SKIP_BOOT").as_deref() != Ok("0"),
-            waiting_for_ui: None,
             boot_fade: None,
             scroll: None,
             smooth: std::env::var("N67_SMOOTH_SCROLL").as_deref() != Ok("0"),
@@ -548,8 +524,7 @@ impl SimulatorApp {
     }
 
     fn reset_display(&mut self) {
-        self.files = Default::default();
-        self.hub.take_files();
+        self.hub.file_error.lock().unwrap().take();
         self.texture = None;
         self.scroll = None;
         self.previous = Arc::default();
@@ -559,12 +534,7 @@ impl SimulatorApp {
         self.last_touch = None;
         self.pending_drag_frame = false;
         self.boot_fade = None;
-        self.waiting_for_ui = None;
         if self.firmware.profile.board == Board::P67 || self.power != PowerState::Running { return; }
-        if self.firmware.full_support() && self.skip_boot && self.companion.state().0 != n67_core::engine::CompanionLink::Unpaired {
-            self.waiting_for_ui = Some(Instant::now());
-            return;
-        }
         self.boot_fade = (std::env::var("N67_BOOT_FADE").as_deref() != Ok("0")).then(|| {
             let mut fade = BootFade::new();
             fade.sequence = BootSequence::load(&self.startup);
@@ -584,6 +554,13 @@ impl SimulatorApp {
     }
 
     fn toggle_tool(&mut self, tool: Tool) {
+        self.hub.file_error.lock().unwrap().take();
+        if tool == Tool::Files {
+            if self.hub.events.send(GuiEvent::OpenFiles).is_err() {
+                self.hub.file_error("手环引擎已断开".into());
+            }
+            return;
+        }
         self.active_tool = (self.active_tool != Some(tool)).then_some(tool);
     }
 
@@ -624,7 +601,6 @@ impl SimulatorApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(self.firmware.profile.code).color(Color32::from_gray(155)))
                             .on_hover_text(self.firmware.to_string());
-                        if self.waiting_for_ui.is_some() { ui.weak("正在恢复表盘…"); }
                     });
                 });
                 if let Some(name) = &self.save_name {
@@ -662,13 +638,6 @@ impl SimulatorApp {
                     }
                     return;
                 }
-                // Give the file list the full sidebar and keep its navigation outside the scroll area.
-                if self.active_tool == Some(Tool::Files) && self.hub.frame.lock().unwrap().install_ready {
-                    if self.files.show(ui, &self.hub, self.firmware.profile.board) {
-                        self.active_tool = None;
-                    }
-                    return;
-                }
                 for row in tools(self.firmware.support()).chunks(2) {
                     ui.horizontal(|ui| {
                         let gap = ui.spacing().item_spacing.x;
@@ -683,6 +652,9 @@ impl SimulatorApp {
                             }
                         }
                     });
+                }
+                if let Some(error) = self.hub.file_error.lock().unwrap().as_deref() {
+                    ui.colored_label(Color32::LIGHT_RED, error);
                 }
                 ui.separator();
                 let Some(tool) = self.active_tool else {
@@ -703,10 +675,7 @@ impl SimulatorApp {
 
     fn show_tool(&mut self, ui: &mut Ui, tool: Tool) {
         match tool {
-            Tool::Files => {
-                ui.strong("手环文件");
-                ui.weak("请等待手环启动完成。");
-            }
+            Tool::Files => unreachable!("文件管理直接打开系统窗口"),
             Tool::Install => {
                 let ready = self.hub.frame.lock().unwrap().install_ready;
                 self.installer.show(ui, &self.hub, ready);
@@ -777,7 +746,7 @@ impl SimulatorApp {
     }
 
     fn handle_pointer(&mut self, action: PointerAction, pos: Pos2, screen_rect: Rect) {
-        if self.power != PowerState::Running || self.waiting_for_ui.is_some() { return; }
+        if self.power != PowerState::Running { return; }
         match action {
             PointerAction::Move => {
                 if self.primary_down {
@@ -841,12 +810,8 @@ impl App for SimulatorApp {
         if (self.picker.is_some() && !self.in_session) || self.closing { return; }
         let screen_rect = self.current_screen_rect;
         if self.firmware.full_support() && self.power == PowerState::Running && !raw_input.dropped_files.is_empty() {
-            if self.active_tool == Some(Tool::Files) {
-                self.files.drop_files(&raw_input.dropped_files);
-            } else {
-                self.active_tool = Some(Tool::Install);
-                self.installer.drop_files(&raw_input.dropped_files, &self.hub);
-            }
+            self.active_tool = Some(Tool::Install);
+            self.installer.drop_files(&raw_input.dropped_files, &self.hub);
         }
         use egui::{Event, PointerButton};
         for event in &raw_input.events {
@@ -862,10 +827,8 @@ impl App for SimulatorApp {
                         }
                     }
                 }
-                // File rows handle secondary clicks on release. Don't switch tools on press.
-                Event::PointerButton { pos, button: PointerButton::Secondary, pressed: true, .. }
-                    if self.power == PowerState::Running
-                        && (self.active_tool != Some(Tool::Files) || screen_rect.contains(pos)) =>
+                Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. }
+                    if self.power == PowerState::Running =>
                 {
                     self.toggle_tool(tools(self.firmware.support())[0].0);
                 }
@@ -905,7 +868,7 @@ impl App for SimulatorApp {
             }
         }
 
-        let (power, cleared_at, ui_ready, newest) = {
+        let (power, cleared_at, newest) = {
             let frame = self
                 .hub
                 .frame
@@ -919,7 +882,7 @@ impl App for SimulatorApp {
             let newest = if changed && !defer {
                 frame.shared.clone().map(|pixels| (frame.seq, pixels))
             } else { None };
-            (frame.power, frame.cleared_at, frame.install_ready, newest)
+            (frame.power, frame.cleared_at, newest)
         };
         let powered_on = power == PowerState::Running && self.power != PowerState::Running;
         self.power = power;
@@ -930,17 +893,7 @@ impl App for SimulatorApp {
             self.companion.set_finding(false);
         }
 
-        // The install gate opens on the first UI beyond the centred boot logo.
-        // Do not consume a hidden sequence: a static face may have no successor.
-        if let Some(start) = self.waiting_for_ui {
-            let remaining = RESUME_TIMEOUT.saturating_sub(start.elapsed());
-            if ui_ready || remaining.is_zero() {
-                self.waiting_for_ui = None;
-            } else {
-                ctx.request_repaint_after(remaining);
-            }
-        }
-        if let Some((seq, bgr)) = newest.filter(|_| self.waiting_for_ui.is_none()) {
+        if let Some((seq, bgr)) = newest {
             // A fade renders intermediate pixels and a scroll uses a taller
             // texture. Neither is a valid base for a partial screen upload.
             let plain = self.boot_fade.is_none() && self.scroll.is_none();
@@ -1497,96 +1450,14 @@ mod tests {
     }
 
     #[test]
-    fn paired_start_waits_for_ui_then_allows_touch_and_normal_frames() {
+    fn paired_start_shows_boot_animation() {
         use n67_core::engine::{snapshot::DeviceState, CompanionLink};
         for link in [CompanionLink::Connected, CompanionLink::Offline] {
-            let (mut app, events) = test_app();
-            app.skip_boot = true;
-            let ctx = Context::default();
-            app.start_session(crate::saves::Started {
-                name: Some("测试".into()), device: DeviceState { link, ..Default::default() },
-            });
-            let startup = Arc::new(vec![32; FRAME_BYTES]);
-            app.hub.offer_frame(startup.clone(), false);
-            draw_device(&ctx, &mut app);
-            assert!(app.texture.is_none() && app.previous.is_empty() && app.boot_fade.is_none());
-            app.handle_pointer(PointerAction::Press, default_rect().center(), default_rect());
-            assert!(events.try_recv().is_err());
-            // Readiness alone may change while the firmware reuses a buffer.
-            app.hub.offer_frame(startup, true);
-            draw_device(&ctx, &mut app);
-            assert!(app.texture.is_some() && app.scroll.is_none());
-            app.handle_pointer(PointerAction::Press, default_rect().center(), default_rect());
-            assert!(matches!(events.try_recv(), Ok(GuiEvent::Touch { event: EV_DOWN, .. })));
-            app.hub.offer_frame(Arc::new(vec![40; FRAME_BYTES]), false);
-            draw_device(&ctx, &mut app);
-            assert_eq!(app.previous[0], 40);
-        }
-    }
-
-    #[test]
-    fn restart_between_gui_passes_does_not_reveal_the_boot_logo() {
-        use n67_core::engine::{snapshot::DeviceState, CompanionLink};
-        let (mut app, _events) = test_app();
-        app.skip_boot = true;
-        let ctx = Context::default();
-        app.start_session(crate::saves::Started {
-            name: Some("测试".into()), device: DeviceState { link: CompanionLink::Offline, ..Default::default() },
-        });
-        app.hub.offer_frame(Arc::new(vec![200; FRAME_BYTES]), true);
-        draw_device(&ctx, &mut app);
-        assert!(app.texture.is_some());
-        app.hub.set_power(PowerState::Restarting);
-        app.hub.set_power(PowerState::Running);
-        app.hub.offer_frame(Arc::new(vec![50; FRAME_BYTES]), false);
-        draw_device(&ctx, &mut app);
-        assert!(app.texture.is_none() && app.previous.is_empty());
-        app.hub.offer_frame(Arc::new(vec![230; FRAME_BYTES]), true);
-        draw_device(&ctx, &mut app);
-        assert_eq!(app.previous[0], 230);
-    }
-
-    #[test]
-    fn power_on_times_out_to_the_latest_static_frame_without_another_publish() {
-        use n67_core::engine::{snapshot::DeviceState, CompanionLink};
-        let (mut app, _events) = test_app();
-        app.skip_boot = true;
-        let ctx = Context::default();
-        app.start_session(crate::saves::Started {
-            name: Some("测试".into()), device: DeviceState { link: CompanionLink::Connected, ..Default::default() },
-        });
-        app.hub.set_power(PowerState::Off);
-        draw_device(&ctx, &mut app);
-        assert!(app.waiting_for_ui.is_none());
-        app.hub.set_power(PowerState::Running);
-        app.hub.offer_frame(Arc::new(vec![18; FRAME_BYTES]), false);
-        draw_device(&ctx, &mut app);
-        assert!(app.waiting_for_ui.is_some() && app.texture.is_none());
-        app.waiting_for_ui = Some(Instant::now() - RESUME_TIMEOUT);
-        draw_device(&ctx, &mut app);
-        assert_eq!(app.previous[0], 18);
-        assert!(app.texture.is_some() && app.waiting_for_ui.is_none());
-        assert!(!app.hub.frame.lock().unwrap().install_ready);
-    }
-
-    #[test]
-    fn unpaired_p67_and_opt_out_keep_the_first_raw_frame() {
-        use n67_core::engine::{snapshot::DeviceState, CompanionLink};
-        for (p67, link, skip) in [
-            (false, CompanionLink::Unpaired, true),
-            (true, CompanionLink::Connected, true),
-            (false, CompanionLink::Connected, false),
-        ] {
             let (mut app, _events) = test_app();
-            app.firmware = test_firmware(p67);
-            app.skip_boot = skip;
             app.start_session(crate::saves::Started {
                 name: Some("测试".into()), device: DeviceState { link, ..Default::default() },
             });
-            app.hub.offer_frame(Arc::new(vec![77; FRAME_BYTES]), false);
-            draw_device(&Context::default(), &mut app);
-            assert!(app.waiting_for_ui.is_none());
-            assert_eq!(app.previous[0], 77);
+            assert!(app.boot_fade.is_some());
         }
     }
 
@@ -1643,8 +1514,7 @@ mod tests {
             let default = Tool::Connection;
             assert_eq!(app.active_tool, Some(default));
             for (key, tool) in [(Key::F8, Tool::Activity), (Key::F9, Tool::Time),
-                (Key::F6, Tool::Connection), (Key::F7, Tool::Power), (Key::F10, Tool::Install),
-                (Key::F12, Tool::Files)] {
+                (Key::F6, Tool::Connection), (Key::F7, Tool::Power), (Key::F10, Tool::Install)] {
                 let mut raw = RawInput::default();
                 for key in [Key::Escape, key] {
                     raw.events.push(Event::Key {
@@ -1666,22 +1536,18 @@ mod tests {
     }
 
     #[test]
-    fn file_sidebar_keeps_secondary_clicks_while_the_display_toggles_tools() {
+    fn f12_opens_system_files_without_switching_panels() {
         let (mut app, events) = test_app();
         let ctx = Context::default();
-        app.active_tool = Some(Tool::Files);
-        app.current_screen_rect = Rect::from_min_max(Pos2::new(20., 40.), Pos2::new(400., 600.));
-        for (x, tool) in [(500., Tool::Files), (120., Tool::Connection)] {
+        app.active_tool = Some(Tool::Activity);
+        for repeat in [false, true, false] {
             let mut input = egui::RawInput::default();
-            for pressed in [true, false] {
-                input.events.push(egui::Event::PointerButton {
-                    pos: Pos2::new(x, 250.), button: egui::PointerButton::Secondary,
-                    pressed, modifiers: Default::default(),
-                });
-            }
+            input.events.push(egui::Event::Key {
+                key: Key::F12, physical_key: None, pressed: true, repeat, modifiers: Default::default(),
+            });
             app.raw_input_hook(&ctx, &mut input);
-            assert_eq!(app.active_tool, Some(tool));
-            assert_eq!(input.events.len(), 2);
+            assert_eq!(app.active_tool, Some(Tool::Activity));
+            assert_eq!(events.try_recv().ok(), (!repeat).then_some(GuiEvent::OpenFiles));
         }
         assert!(events.try_recv().is_err());
     }
@@ -1717,7 +1583,7 @@ mod tests {
         let (mut app, events) = test_app();
         let panels = [(Tool::Connection, "发起模拟配对"), (Tool::Activity, "前往模拟连接"),
             (Tool::Time, "跟随本机时间"), (Tool::Power, "重启手环"),
-            (Tool::Install, "选择文件"), (Tool::Files, "手环文件")];
+            (Tool::Install, "选择文件")];
         for (tool, _) in panels {
             app.active_tool = Some(tool);
             let raw = egui::RawInput {

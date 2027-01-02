@@ -64,9 +64,10 @@ fn main() {
     if argument.as_ref().is_some_and(|arg| arg == "--license") {
         // Single-file downloads carry the notices even without a guest system.
         std::print!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             include_str!("../../../LICENSE"),
-            include_str!("../../../THIRD_PARTY.md")
+            include_str!("../../../THIRD_PARTY.md"),
+            include_str!("../../../LICENSE-APACHE-2.0")
         );
         return;
     }
@@ -347,6 +348,7 @@ fn run_engine(
     let mut power = PowerState::Running;
     let mut install_status = InstallStatus::Idle;
     let mut log_cursor = 0;
+    let mut files = files::Manager::default();
     hub.log.reset_firmware();
     while !hub.should_close() {
         while let Ok(event) = events.try_recv() {
@@ -380,12 +382,11 @@ fn run_engine(
                     hub.request_close();
                     return Ok(());
                 }
-                GuiEvent::Files(request) => {
-                    if let Err(error) = engine.request_files(request) {
-                        hub.finish_files(Err(error));
+                GuiEvent::OpenFiles => {
+                    if let Err(error) = files.open(&engine) {
+                        hub.file_error(error);
                     }
                 }
-                GuiEvent::CancelFileTransfer => engine.cancel_file_transfer(),
                 GuiEvent::Install(package) => {
                     if let Err(reason) = engine.install_package(package) {
                         let status = engine.install_status().clone();
@@ -478,6 +479,9 @@ fn run_engine(
                 }
             }
         }
+        if let Err(error) = files.poll(&mut engine) {
+            hub.file_error(error);
+        }
         let step_started = Instant::now();
         let finding = engine.finding_band();
         let result = engine.step();
@@ -498,7 +502,7 @@ fn run_engine(
         let mut save_now = false;
         if let Some(result) = engine.take_file_result() {
             save_now = matches!(result, Ok(n67_core::engine::files::Reply::Changed));
-            hub.finish_files(result);
+            files.finish(result);
         }
         if engine.install_status() != &install_status {
             install_status = engine.install_status().clone();
@@ -515,6 +519,7 @@ fn run_engine(
             power = engine.power_state();
             hub.set_power(power);
             if matches!(power, PowerState::Off | PowerState::Restarting) {
+                files = files::Manager::default();
                 hub.confirm_companion(pending_companion, false);
                 pending_companion = 0;
                 test_touch_up_at = None;

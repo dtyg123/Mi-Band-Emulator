@@ -99,6 +99,7 @@ impl Upload {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    Stat { path: String, follow: bool },
     List(String),
     Read(String),
     CreateDir(String),
@@ -106,6 +107,7 @@ pub enum Request {
     Upload { path: String, source: Upload, replace: bool },
     Rename(String, String),
     ReplaceByRename(String, String),
+    Move { from: String, to: String, replace: bool },
     Delete(String, bool), // true for an empty directory
 }
 
@@ -117,6 +119,8 @@ pub struct Entry {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
+    Metadata { directory: bool, link: bool, size: u64, modified: u64 },
+    Missing,
     Entries(Vec<Entry>),
     Data(Vec<u8>),
     Changed,
@@ -146,7 +150,9 @@ fn check_buffer(path: &str) -> Result<(), String> {
 impl Request {
     fn path(&self) -> &str {
         match self {
-            Self::List(p)
+            Self::Stat { path: p, .. }
+            | Self::Move { from: p, .. }
+            | Self::List(p)
             | Self::Read(p)
             | Self::CreateDir(p)
             | Self::Import(p, _)
@@ -159,7 +165,7 @@ impl Request {
 
     fn validate(&self) -> Result<(), String> {
         let path = self.path();
-        if path == "/" && matches!(self, Self::List(_)) {
+        if path == "/" && matches!(self, Self::List(_) | Self::Stat { .. }) {
             return Ok(());
         }
         let relative = path.strip_prefix('/').ok_or("请输入手环绝对路径")?;
@@ -168,6 +174,12 @@ impl Request {
             child("", part)?;
         }
         let parent = path.rsplit_once('/').unwrap().0;
+        if let Self::Move { to, .. } = self {
+            Self::CreateDir(to.clone()).validate()?;
+            if to == path || to.strip_prefix(path).is_some_and(|s| s.starts_with('/')) {
+                return Err("不能将目录移入自身".into());
+            }
+        }
         if let Self::Rename(_, name) | Self::ReplaceByRename(_, name) = self {
             if child(parent, name)? == path {
                 return Err("新名称与原名称相同".into());
@@ -177,7 +189,7 @@ impl Request {
     }
 
     fn modifies(&self) -> bool {
-        !matches!(self, Self::Read(_) | Self::List(_))
+        !matches!(self, Self::Read(_) | Self::List(_) | Self::Stat { .. })
     }
 
     fn import_size(&self) -> Option<u64> {
@@ -353,13 +365,21 @@ impl Job {
             Phase::Errno => (fs.errno_location, [0; 3]),
             Phase::Check => {
                 put(BASE, format!("{path}\0").as_bytes())?;
-                (fs.nx_stat, [BASE, CHUNK, u64::from(!self.request.modifies())])
+                let follow = match self.request {
+                    Request::Stat { follow, .. } => follow,
+                    _ => !self.request.modifies(),
+                };
+                (fs.nx_stat, [BASE, CHUNK, u64::from(follow)])
             }
             Phase::Destination => {
-                let (Request::Rename(_, name) | Request::ReplaceByRename(_, name)) = &self.request else {
-                    unreachable!()
+                let destination = match &self.request {
+                    Request::Rename(_, name) | Request::ReplaceByRename(_, name) => {
+                        child(path.rsplit_once('/').unwrap().0, name)?
+                    }
+                    Request::Move { to, .. } => to.clone(),
+                    _ => unreachable!(),
                 };
-                put(SECOND, format!("{}\0", child(path.rsplit_once('/').unwrap().0, name)?).as_bytes())?;
+                put(SECOND, format!("{destination}\0").as_bytes())?;
                 (fs.nx_stat, [SECOND, CHUNK, 0])
             }
             Phase::Open => {
@@ -398,7 +418,7 @@ impl Job {
             Phase::Cleanup => (fs.unlink, [BASE, 0, 0]),
             Phase::Change => match self.request {
                 Request::CreateDir(_) => (fs.mkdir, [BASE, 0o755, 0]),
-                Request::Rename(..) | Request::ReplaceByRename(..) => (fs.rename, [BASE, SECOND, 0]),
+                Request::Rename(..) | Request::ReplaceByRename(..) | Request::Move { .. } => (fs.rename, [BASE, SECOND, 0]),
                 Request::Delete(_, dir) => (if dir { fs.rmdir } else { fs.unlink }, [BASE, 0, 0]),
                 _ => unreachable!(),
             },
@@ -438,7 +458,7 @@ impl Job {
                 self.stream = kind != 0x8000;
                 Phase::Open
             }
-            Request::Rename(..) | Request::ReplaceByRename(..) => Phase::Destination,
+            Request::Rename(..) | Request::ReplaceByRename(..) | Request::Move { .. } => Phase::Destination,
             Request::Delete(_, dir) if dir == (kind == 0x4000) => Phase::Change,
             _ => return Err("文件类型已变化或不受支持，请刷新".into()),
         };
@@ -484,9 +504,25 @@ impl Job {
                 self.errno = rc as u32 as u64;
                 self.phase = Phase::Check;
             }
+            Phase::Check if matches!(self.request, Request::Stat { .. }) && rc == -2 => {
+                return Ok(Some(Reply::Missing));
+            }
+            Phase::Check if matches!(self.request, Request::Stat { .. }) && rc == 0 => {
+                let stat = s.read_bytes(CHUNK, 64).ok_or("无法读取文件属性")?;
+                let kind = u32::from_le_bytes(stat[8..12].try_into().unwrap()) & 0xf000;
+                // The two NuttX ABIs place st_size and st_mtim.tv_sec eight bytes apart.
+                let offset = match s.firmware.profile.board { Board::N67 => 24, Board::P67 => 32 };
+                let field = |at| u64::from_le_bytes(stat[at..at + 8].try_into().unwrap());
+                return Ok(Some(Reply::Metadata {
+                    directory: kind == 0x4000,
+                    link: kind == 0xa000,
+                    size: if kind == 0x4000 { 0 } else { field(offset) },
+                    modified: field(offset + 24),
+                }));
+            }
             Phase::Check => self.checked(s, rc)?,
             Phase::Destination => {
-                if rc != 0 || !matches!(self.request, Request::ReplaceByRename(..)) {
+                if rc != 0 || !matches!(self.request, Request::ReplaceByRename(..) | Request::Move { replace: true, .. }) {
                     check_absent(rc)?;
                 }
                 self.phase = Phase::Change;
@@ -658,6 +694,22 @@ mod tests {
         }
         assert!(CreateDir(USER.into()).validate().is_ok());
         assert!(CreateDir("/data/user/目录/照片".into()).validate().is_ok());
+    }
+
+    #[test]
+    fn stat_is_read_only_and_moves_validate_both_paths() {
+        for follow in [true, false] {
+            let stat = Stat { path: "/".into(), follow };
+            assert!(stat.validate().is_ok());
+            assert!(!stat.modifies());
+        }
+        let move_to = |to: &str| Move { from: "/data/a".into(), to: to.into(), replace: true };
+        for target in ["/", "relative", "/data/../a", "/data/a", "/data/a/sub"] {
+            assert!(move_to(target).validate().is_err());
+        }
+        assert!(move_to("/data/ab").validate().is_ok());
+        assert!(move_to("/tmp/文件").validate().is_ok());
+        assert!(move_to("/tmp/文件").modifies());
     }
 
     #[test]

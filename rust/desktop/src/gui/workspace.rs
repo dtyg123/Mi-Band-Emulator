@@ -36,6 +36,7 @@ pub(crate) fn run_gui(project: Project, image: Image, log: LogBuffer) -> eframe:
             .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
         Ok(Box::new(Workspace {
             tabs: vec![first], active: 0, next_id: 2,
+            new_firmware: Default::default(),
             strip: Default::default(), close_queue: VecDeque::new(),
             show_log: false, exiting: false, deadline,
         }))
@@ -100,7 +101,7 @@ impl Tab {
         if self.failure.is_none() { self.app.sync_session(); }
     }
 
-    fn label(&self) -> String {
+    fn state_label(&self) -> String {
         let state = if self.failure.is_some() { "已停止" }
             else if self.app.closing { "保存中" }
             else if self.pending() { "开机中" }
@@ -108,6 +109,11 @@ impl Tab {
             else if self.app.hub.frame.lock().unwrap().power == PowerState::Off { "已关机" }
             else { self.app.save_name.as_deref().unwrap_or("临时") };
         format!("手环 {} · {state}", self.app.hub.id)
+    }
+
+    fn label(&self) -> String {
+        let fw = &self.project.firmware;
+        format!("{} {} · {}", fw.profile.code, fw.version, self.state_label())
     }
 }
 
@@ -126,6 +132,7 @@ struct Workspace {
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
+    new_firmware: system::Import,
     strip: tab_bar::TabBar,
     close_queue: VecDeque<u64>,
     show_log: bool,
@@ -135,7 +142,7 @@ struct Workspace {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
-    Select(usize), Add, Close(usize), CloseOthers(usize), CloseRight(usize),
+    Select(usize), Add, AddFirmware, Close(usize), CloseOthers(usize), CloseRight(usize),
     Move(usize, usize), Logs,
 }
 
@@ -157,6 +164,12 @@ impl Workspace {
         ctx.request_repaint();
     }
 
+    fn insert_tab(&mut self, tab: Tab, ctx: &Context) {
+        self.next_id += 1;
+        self.tabs.push(tab);
+        self.activate(self.tabs.len() - 1, ctx);
+    }
+
     fn apply(&mut self, action: Action, ctx: &Context) {
         match action {
             Action::Select(index) => {
@@ -172,15 +185,16 @@ impl Workspace {
             }
             Action::Add => {
                 match Tab::spawn(&self.tabs[self.active].project, self.next_id, None, Default::default(), ctx) {
-                    Ok(tab) => {
-                        self.next_id += 1;
-                        self.tabs.push(tab);
-                        self.activate(self.tabs.len() - 1, ctx);
-                    }
+                    Ok(tab) => self.insert_tab(tab, ctx),
                     Err(err) => {
                         self.tabs[self.active].app.hub.log.push(true, &format!("无法新建手环：{err}"));
                         self.show_log = true;
                     }
+                }
+            }
+            Action::AddFirmware => {
+                if !self.new_firmware.busy() {
+                    self.open_firmware(crate::installer::pick_system());
                 }
             }
             Action::Close(index) | Action::CloseOthers(index) | Action::CloseRight(index) => {
@@ -321,7 +335,8 @@ impl App for Workspace {
         bar.set_height(BAR);
         let locked = self.exiting || self.tabs[self.active].app.closing;
         if !locked {
-            if let Some(action) = self.strip.show(ui, bar, &self.tabs, self.active, self.show_log) {
+            self.finish_import(&ctx);
+            if let Some(action) = self.strip.show(ui, bar, &self.tabs, self.active, self.show_log, self.new_firmware.busy()) {
                 self.apply(action, &ctx);
             }
         } else {
@@ -392,6 +407,7 @@ mod tests {
             Tab { project: test_project(), import: Default::default(), app, panel: Default::default(), worker: None, failure: None }
         }).collect();
         (Workspace { tabs, active: 0, next_id: 3,
+            new_firmware: Default::default(),
             strip: Default::default(), close_queue: VecDeque::new(),
             show_log: false, exiting: false, deadline: None }, receivers)
     }

@@ -8,6 +8,14 @@ name = "n67sim"
 path = "src/main.rs"
 
 [dependencies]
+bytes = "1"
+dav-server = { version = "0.12.1", default-features = false, features = ["proppatch"] }
+futures-util = "0.3"
+getrandom = "0.4"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "sync", "net", "time", "macros"] }
 n67-core = { path = "../core" }
 eframe = { version = "0.38", default-features = false, features = ["glow"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -16,7 +24,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_NetworkManagement_WNet", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }

@@ -6,7 +6,20 @@
 | --- | --- | --- |
 | Rust 依赖 | 窗口、字体渲染、镜像读取、压缩、JNI 等 | 确切版本及校验值见 [Cargo.lock](rust/Cargo.lock)。各 crate 的许可证见其清单和所附许可文件。 |
 | rfd | Linux 和 macOS 的原生文件选择器 | MIT · 依赖许可证见 [Cargo.lock](rust/Cargo.lock) |
+| [dav-server](https://github.com/messense/dav-server-rs) | F12 本机 WebDAV 服务 | [Apache-2.0](LICENSE-APACHE-2.0) |
+| bytes、hyper、hyper-util、tokio | HTTP 连接与异步读写 | MIT |
+| futures-util、getrandom、tempfile | 请求处理、随机共享名、上传暂存 | MIT 或 Apache-2.0 |
 | Android 构建依赖 | Android Gradle 插件、Kotlin 和协程 | 见 [工程配置](rust/android/build.gradle.kts) 和 [应用配置](rust/android/app/build.gradle.kts)，包括 [kotlinx.coroutines](https://github.com/Kotlin/kotlinx.coroutines)（Apache-2.0）。 |
+
+F12 所用 MIT 组件的版权声明（许可正文见 [LICENSE](LICENSE)）：
+
+- bytes: Copyright (c) 2018 Carl Lerche
+- hyper: Copyright (c) 2014-2026 Sean McArthur
+- hyper-util: Copyright (c) 2023-2025 Sean McArthur
+- tokio: Copyright (c) Tokio Contributors
+- futures-util: Copyright (c) 2016 Alex Crichton; Copyright (c) 2017 The Tokio Authors
+- getrandom: Copyright (c) 2018-2026 The rust-random Project Developers; Copyright (c) 2014 The Rust Project Developers
+- tempfile: Copyright (c) 2015 Steven Allen
 
 在 `rust` 目录运行 `cargo metadata --locked --format-version 1` 可查看依赖的 `license`、`license_file` 和来源。打包前还应检查实际目标平台和启用的功能，例如桌面测试使用的 egui 内置字体。
 

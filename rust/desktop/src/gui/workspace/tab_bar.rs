@@ -60,19 +60,26 @@ impl TabBar {
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, rect: Rect, tabs: &[Tab], active: usize, logs: bool) -> Option<Action> {
+    pub(super) fn show(&mut self, ui: &mut Ui, rect: Rect, tabs: &[Tab], active: usize, logs: bool, importing: bool) -> Option<Action> {
         let mut action = None;
         let mut bar = ui.new_child(UiBuilder::new().id_salt("device-tabs").max_rect(rect));
         bar.painter().rect_filled(rect, 0., BAR_BG);
         bar.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_rgb(41, 48, 60);
         bar.visuals_mut().selection.bg_fill = Color32::from_rgb(29, 66, 92);
+        bar.spacing_mut().button_padding.x = 4.;
         let control = |x, w| Rect::from_min_size(pos2(x, rect.top() + 7.), vec2(w, 32.));
-        let log_rect = control(rect.right() - 126., 116.);
-        let button = Button::new("运行日志").shortcut_text("F11").selected(logs).corner_radius(7);
-        if bar.put(log_rect, button).clicked() { action = Some(Action::Logs); }
+        let open_rect = control(rect.right() - 126., 72.);
+        let open = if importing { "校验中…" } else { "打开固件" };
+        let response = bar.put(open_rect, Button::new(open).corner_radius(7));
+        if !importing && response.on_hover_text("导入 .bin / .zip 并新建手环  Ctrl+O").clicked() {
+            action = Some(Action::AddFirmware);
+        }
+        let log_rect = control(rect.right() - 50., 40.);
+        let button = Button::new("日志").selected(logs).corner_radius(7);
+        if bar.put(log_rect, button).on_hover_text("运行日志  F11").clicked() { action = Some(Action::Logs); }
 
         let left = rect.left() + 8.;
-        let space = log_rect.left() - 44. - left;
+        let space = open_rect.left() - 44. - left;
         let width = self.fit(space, tabs.len(), active);
         let overflow = self.visible < tabs.len();
         if overflow { self.scroll(&bar, control(left, space), tabs.len()); }
@@ -80,10 +87,10 @@ impl TabBar {
         let stride = width + GAP;
         let end = start + stride * self.visible as f32 - GAP;
         let plus = control(end + 6. + if overflow { ARROW } else { 0. }, 32.);
-        if icon(&bar, plus, Icon::Add, true).on_hover_text("新建手环  Ctrl+T").clicked() {
+        if icon(&bar, plus, Icon::Add, true).on_hover_text("沿用当前固件新建手环  Ctrl+T").clicked() {
             action = Some(Action::Add);
         }
-        let blank = control(plus.right(), log_rect.left() - plus.right());
+        let blank = control(plus.right(), open_rect.left() - plus.right());
         if bar.interact(blank, bar.scope_id().with("blank"), Sense::click()).double_clicked() {
             action = Some(Action::Add);
         }
@@ -106,8 +113,11 @@ impl TabBar {
             }
             response.context_menu(|ui| {
                 ui.set_min_width(182.);
-                if ui.add(Button::new("新建手环").shortcut_text("Ctrl+T")).clicked() {
+                if ui.add(Button::new("沿用当前固件新建手环").shortcut_text("Ctrl+T")).clicked() {
                     action = Some(Action::Add);
+                }
+                if ui.add_enabled(!importing, Button::new("导入固件并新建手环").shortcut_text("Ctrl+O")).clicked() {
+                    action = Some(Action::AddFirmware);
                 }
                 ui.separator();
                 if ui.add_enabled(enabled, Button::new("关闭此标签")).clicked() { action = Some(Action::Close(i)); }
@@ -172,10 +182,21 @@ fn paint(ui: &Ui, tab: &Tab, rect: Rect, selected: bool, hovered: bool, close_ho
         else { Color32::from_rgb(142, 158, 178) };
     p.circle_filled(pos2(rect.left() + 13., y), 3.5, dot);
     let color = if selected { Color32::WHITE } else { TEXT };
-    let mut job = egui::text::LayoutJob::simple_singleline(tab.label(), FontId::proportional(14.), color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 52.).max(0.));
-    let text = p.layout_job(job);
-    p.galley(pos2(rect.left() + 23., y - text.size().y / 2.), text, color);
+    let fw = &tab.project.firmware;
+    let width = (rect.width() - 50.).max(0.);
+    let line = |label, size, center, tint| {
+        let mut job = egui::text::LayoutJob::simple_singleline(label, FontId::proportional(size), tint);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        let text = p.layout_job(job);
+        p.galley(pos2(rect.left() + 21., center - text.size().y / 2.), text, tint);
+    };
+    if width < 102. {
+        line(format!("{} #{}", fw.profile.code, tab.app.hub.id), 11., y - 8., color);
+        line(fw.version.clone(), 11., y + 8., TEXT);
+    } else {
+        line(format!("{} {}", fw.profile.code, fw.version), 13., y - 8., color);
+        line(tab.state_label(), 11., y + 8., TEXT);
+    }
     let c = pos2(rect.right() - 16., y);
     if close_hovered { p.circle_filled(c, 10., Color32::from_white_alpha(35)); }
     let stroke = Stroke::new(1.5, if tab.pending() || tab.app.closing { Color32::DARK_GRAY } else { color });

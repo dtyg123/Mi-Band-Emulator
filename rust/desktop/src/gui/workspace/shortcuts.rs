@@ -29,6 +29,7 @@ pub(super) fn shortcut(event: &egui::Event, active: usize, count: usize) -> Opti
     let last = count - 1;
     match (key, modifiers.shift) {
         (T, false) if !repeat => Some(Action::Add),
+        (O, false) if !repeat => Some(Action::AddFirmware),
         (W, false) if !repeat => Some(Action::Close(active)),
         (Tab | PageDown, false) => Some(Action::Select((active + 1) % count)),
         (Tab, true) | (PageUp, false) => {
@@ -65,6 +66,7 @@ mod tests {
     fn add_close_and_logs_only_fire_on_initial_press() {
         for (key, modifiers, expected) in [
             (Key::T, M::CTRL, Action::Add),
+            (Key::O, M::CTRL, Action::AddFirmware),
             (Key::W, M::CTRL | M::COMMAND, Action::Close(2)),
             (Key::F11, M::NONE, Action::Logs),
         ] {
@@ -130,11 +132,12 @@ mod tests {
 
     #[test]
     fn unrelated_modifier_combinations_are_ignored() {
-        for key in [Key::T, Key::W, Key::Num1, Key::Num9] {
+        for key in [Key::T, Key::O, Key::W, Key::Num1, Key::Num9] {
             assert_eq!(shortcut(&press(key, M::CTRL | M::SHIFT), 1, 3), None);
         }
         for key in [
             Key::T,
+            Key::O,
             Key::W,
             Key::Tab,
             Key::PageUp,
