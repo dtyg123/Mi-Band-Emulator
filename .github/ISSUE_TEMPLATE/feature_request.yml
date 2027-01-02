@@ -12,12 +12,12 @@ body:
       required: true
 
   - type: textarea
-    id: solution
+    id: proposal
     attributes:
-      label: 期望的方案
-      description: 描述你希望看到的行为，有界面草图或参考项目更好。
+      label: 方案
+      description: 可选。期望的行为、实现思路，或考虑过的替代做法。
     validations:
-      required: true
+      required: false
 
   - type: dropdown
     id: platforms
@@ -33,22 +33,24 @@ body:
     validations:
       required: true
 
-  - type: textarea
-    id: alternatives
+  - type: dropdown
+    id: has_pr
     attributes:
-      label: 替代方案
-      description: 可选。目前绕过问题的方法，或考虑过但没选的其他做法。
+      label: 是否已有 PR
+      options:
+        - 已有 PR
+        - 计划提交
+        - 暂无计划
     validations:
       required: false
 
-  - type: dropdown
-    id: contribute
+  - type: textarea
+    id: pr_links
     attributes:
-      label: 是否愿意提交 Pull Request
-      options:
-        - 愿意，可以做实现
-        - 愿意，但需要指导
-        - 只提需求，暂不实现
+      label: 相关 PR
+      description: 已有 PR 时填写编号或链接，多个用空格或换行分隔。
+      placeholder: "#12 #15"
+      render: text
     validations:
       required: false
 
