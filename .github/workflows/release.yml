@@ -225,6 +225,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: "9.5.1"
+          add-job-summary: never
 
       - name: Build Android APK
         id: apk
