@@ -14,7 +14,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
@@ -271,14 +271,11 @@ struct BridgeState {
 
 impl TcpBridge {
     /// 在 `addr`（如 `127.0.0.1:4567` 或 `:4567`）启动监听并接受客户端连接。
+    /// 只允许本机回环地址，避免把 HCI 记录暴露到局域网。
     pub fn start(addr: &str) -> Result<Self, String> {
-        let normalized = if addr.starts_with(':') {
-            format!("127.0.0.1{addr}")
-        } else {
-            addr.to_string()
-        };
-        let listener = TcpListener::bind(&normalized)
-            .map_err(|e| format!("无法监听蓝牙桥接端口 {normalized}: {e}"))?;
+        let bind = loopback_bind_addr(addr)?;
+        let listener = TcpListener::bind(bind)
+            .map_err(|e| format!("无法监听蓝牙桥接端口 {bind}: {e}"))?;
         let local = listener
             .local_addr()
             .map_err(|e| format!("无法获取桥接监听地址: {e}"))?;
@@ -439,6 +436,23 @@ fn unix_time_ms() -> u64 {
         Ok(duration) => u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         Err(_) => 0,
     }
+}
+
+fn loopback_bind_addr(addr: &str) -> Result<SocketAddr, String> {
+    let normalized = if addr.starts_with(':') {
+        format!("127.0.0.1{addr}")
+    } else {
+        addr.to_string()
+    };
+    let resolved = normalized
+        .to_socket_addrs()
+        .map_err(|e| format!("无法监听蓝牙桥接端口 {normalized}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("无法监听蓝牙桥接端口 {normalized}: 地址无效"))?;
+    if !resolved.ip().is_loopback() {
+        return Err(format!("蓝牙桥接只允许本机回环地址，收到 {resolved}"));
+    }
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -704,5 +718,19 @@ mod tests {
     #[test]
     fn tcp_invalid_address_is_reported() {
         assert!(TcpBridge::start("not-an-address").is_err());
+    }
+
+    #[test]
+    fn tcp_rejects_non_loopback_bind() {
+        match TcpBridge::start("0.0.0.0:0") {
+            Err(error) => assert!(error.contains("回环"), "{error}"),
+            Ok(_) => panic!("non-loopback bind should be rejected"),
+        }
+    }
+
+    #[test]
+    fn tcp_accepts_explicit_loopback_bind() {
+        let bridge = TcpBridge::start("127.0.0.1:0").unwrap();
+        assert!(bridge.local_addr().unwrap().ip().is_loopback());
     }
 }
