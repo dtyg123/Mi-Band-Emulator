@@ -256,12 +256,21 @@ jobs:
 
   release:
     name: 发布 GitHub Release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    # push（main 分支或 v* 标签）或手动触发，且本次包含代码改动时发布。
+    if: >-
+      needs.changes.outputs.code == 'true' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [changes, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
@@ -270,16 +279,40 @@ jobs:
           merge-multiple: true
           skip-decompress: true
 
+      # 规则：版本号（rust/desktop/Cargo.toml）对应的 v 标签不存在 → 正式版；
+      # 否则自动发布 nightly 预发行版。标签推送时直接使用推送的标签。
+      - name: Determine release target
+        id: target
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version="$(grep -m1 '^version' rust/desktop/Cargo.toml | cut -d'"' -f2)"
+          if [[ -n "$(git tag -l "v$version")" ]]; then
+            tag="v$version-nightly.$(date -u +%Y%m%d%H%M)-${GITHUB_SHA::8}"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            tag="v$version"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - name: Create release and upload artifacts
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.target.outputs.tag }}
           draft: false
-          prerelease: false
+          prerelease: ${{ steps.target.outputs.prerelease }}
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
             Windows x64 直接运行 EXE。Linux x64 和 macOS ARM64 下载可执行文件后，先用 `chmod +x 文件名` 赋予执行权限。Android ARM64 的 APK 需要维护者签名后才能安装。
             首次使用请自行准备 N67CN 3.1.175 完整系统 .bin。
+            更新内容、本次发版贡献者、新贡献者与完整变更列表（Full Changelog）由 GitHub 自动生成于下方。
+            带 `nightly` 后缀的版本为自动发布的开发预览；将 `rust/desktop/Cargo.toml` 的 `version` 提升为新号并推送到 main，即自动发布正式版。
           files: |
             release-assets/mi-band-emulator-windows-x64.exe
             release-assets/mi-band-emulator-linux-x64
