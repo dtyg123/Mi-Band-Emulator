@@ -17,8 +17,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub use crate::font::FRAME_BYTES as FRAME_SIZE;
-
 const NOR_SIZE: usize = 0x0200_0000;
 /// Bus page granularity (must match `cpu::bus::PAGE`).
 const BUS_PAGE: usize = 4096;
@@ -106,12 +104,6 @@ enum NandBacking {
 impl NandSource {
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self(NandBacking::Memory(bytes))
-    }
-
-    pub fn from_file(path: &Path) -> Result<Self, String> {
-        let file = fs::File::open(path)
-            .map_err(|e| format!("open NAND image {}: {e}", path.display()))?;
-        Self::from_open_file(file, None)
     }
 
     pub(crate) fn from_validated_file(file: fs::File) -> Result<Self, String> {
@@ -709,10 +701,6 @@ impl Engine {
         self.step()
     }
 
-    pub fn firmware_id(ap: &[u8]) -> (u64, u32) {
-        firmware::fingerprint(ap)
-    }
-
     pub fn firmware(&self) -> &Firmware {
         &self.state.firmware
     }
@@ -1083,12 +1071,6 @@ impl Engine {
             self.state.publish_window_start = Instant::now();
         }
         Some(frame)
-    }
-
-    /// Compatibility wrapper for the original frame API. New callers should
-    /// use [`Self::publish_frame`], which is now the sole frame publisher.
-    pub fn take_frame(&mut self) -> Option<Arc<Vec<u8>>> {
-        self.publish_frame()
     }
 
     /// Drain all vendor-transport packets captured since the previous call.

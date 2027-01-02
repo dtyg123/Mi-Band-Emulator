@@ -59,6 +59,7 @@ pub(super) fn vfs(board: Board) -> &'static Vfs {
 }
 const SECOND: u64 = BASE + (CHUNK - BASE) / 2;
 const DIRENT: usize = 98; // d_type, d_name[97]
+#[cfg(test)]
 pub const USER: &str = "/data/user";
 const INTERRUPTED: &str = "文件操作已被关机或重启中断";
 

@@ -162,6 +162,7 @@ impl BluetoothBridge {
     /// Clear retained packets and reset all cumulative statistics.
     ///
     /// The configured history capacity is unchanged.
+    #[cfg(test)]
     pub fn clear_history(&mut self) {
         self.packets.clear();
         self.total_packets = 0;
@@ -334,6 +335,7 @@ impl TcpBridge {
     }
 
     /// 当前已连接客户端数量（诊断与测试用）。
+    #[cfg(test)]
     pub fn client_count(&self) -> usize {
         self.state
             .lock()

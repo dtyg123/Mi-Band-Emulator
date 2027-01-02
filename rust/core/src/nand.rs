@@ -13,20 +13,6 @@ struct Candidate {
     sort_key: Vec<String>,
 }
 
-/// Build the same page-oriented filesystem image as nand.py.
-pub fn build_nand_image(system_dir: &Path) -> Result<Vec<u8>, String> {
-    let mut image = Vec::new();
-    build_nand_image_to(system_dir, &mut image)?;
-    Ok(image)
-}
-
-/// Build the page-oriented image directly into a writer. This keeps the
-/// normal runtime path from allocating the whole system partition first.
-pub fn write_nand_image(system_dir: &Path, out: &Path) -> Result<(), String> {
-    let file = File::create(out).map_err(|e| format!("create {}: {e}", out.display()))?;
-    write_buffered(system_dir, file)
-}
-
 pub fn create_file_source(system_dir: &Path, cache_dir: &Path) -> Result<NandSource, String> {
     NandSource::generate_in(cache_dir, |file| write_buffered(system_dir, file))
 }
