@@ -1563,11 +1563,11 @@ fn repair_screen_font_cached(s: &EngineState, frame: &mut [u8]) -> bool {
         return false;
     };
 
-    let mut lines: Vec<FontLine> = s.font_lines.values().cloned().collect();
+    let mut lines: Vec<&FontLine> = s.font_lines.values().collect();
     lines.sort_by_key(|l| (l.oy, l.ox));
     let mut repaired = false;
 
-    for line in &lines {
+    for line in lines {
         if line.chars.is_empty() {
             continue;
         }
@@ -1600,12 +1600,16 @@ fn repair_screen_font_cached(s: &EngineState, frame: &mut [u8]) -> bool {
         let py0 = (y0 as i32 - 3).clamp(0, FRAME_HEIGHT as i32 - 1) as usize;
         let px1 = (x1 as i32 + 3).clamp(0, FRAME_WIDTH as i32 - 1) as usize;
         let py1 = (y1 as i32 + 3).clamp(0, FRAME_HEIGHT as i32 - 1) as usize;
-        let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+        let mut counts: Vec<([u8; 3], usize)> = Vec::new();
         for y in py0..=py1 {
             for x in px0..=px1 {
                 let p = pixel_rgb(frame, x, y);
                 if p[0].max(p[1]).max(p[2]) < 120 {
-                    *counts.entry(p).or_insert(0) += 1;
+                    if let Some(entry) = counts.iter_mut().find(|(c, _)| *c == p) {
+                        entry.1 += 1;
+                    } else {
+                        counts.push((p, 1));
+                    }
                 }
             }
         }

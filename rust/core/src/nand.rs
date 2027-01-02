@@ -14,7 +14,33 @@ struct Candidate {
 }
 
 pub fn create_file_source(system_dir: &Path, cache_dir: &Path) -> Result<NandSource, String> {
+    remove_stale_sources(cache_dir);
     NandSource::generate_in(cache_dir, |file| write_buffered(system_dir, file))
+}
+
+/// Remove runtime NAND files left behind by an earlier crash. A file still
+/// held by a live engine cannot be removed on Windows; the error is ignored.
+pub fn remove_stale_sources(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(core) = name
+            .strip_prefix(".n67sim-nand-")
+            .and_then(|rest| rest.strip_suffix(".bin"))
+        else {
+            continue;
+        };
+        let Some((pid, id)) = core.split_once('-') else { continue };
+        if pid.is_empty()
+            || id.is_empty()
+            || !pid.bytes().all(|b| b.is_ascii_digit())
+            || !id.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let _ = fs::remove_file(entry.path());
+    }
 }
 
 fn write_buffered(system_dir: &Path, file: impl Write) -> Result<(), String> {
@@ -199,4 +225,26 @@ fn python_rglob_star(root: &Path) -> Result<Vec<Candidate>, String> {
 
     candidates.sort_by(|left, right| left.sort_key.cmp(&right.sort_key));
     Ok(candidates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_runtime_sources_are_removed_and_other_files_kept() {
+        let dir = std::env::temp_dir().join(format!("n67-nand-cleanup-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join(".n67sim-nand-12345-0.bin");
+        let other = dir.join(".n67sim-nand-abc-0.bin");
+        let keep = dir.join("keep.bin");
+        for file in [&stale, &other, &keep] {
+            fs::write(file, b"x").unwrap();
+        }
+        remove_stale_sources(&dir);
+        assert!(!stale.exists());
+        assert!(other.exists());
+        assert!(keep.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

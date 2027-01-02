@@ -346,6 +346,7 @@ fn run_engine(
     let mut report_steps = 0_u64;
     let mut pending_companion = 0;
     let mut power = PowerState::Running;
+    let mut last_battery = None;
     let mut install_status = InstallStatus::Idle;
     let mut log_cursor = 0;
     let mut files = files::Manager::default();
@@ -498,7 +499,11 @@ fn run_engine(
             hub.set_install_status(InstallStatus::Failed(format!("手环引擎停止：{reason}")));
             return Err(reason);
         }
-        hub.set_battery_state(engine.battery_state());
+        let battery = engine.battery_state();
+        if battery != last_battery {
+            last_battery = battery;
+            hub.set_battery_state(battery);
+        }
         let mut save_now = false;
         if let Some(result) = engine.take_file_result() {
             save_now = matches!(result, Ok(n67_core::engine::files::Reply::Changed));
@@ -588,6 +593,11 @@ fn run_engine(
             step_ms_max = 0.0;
             report_frames = 0;
             report_steps = 0;
+        }
+        // Hidden tabs keep running at a low rate so the guest clock and
+        // background tasks stay alive without competing for CPU.
+        if !hub.is_visible() {
+            std::thread::sleep(Duration::from_millis(16));
         }
     }
     // Timed test shutdown or a platform close that bypassed egui's close event.

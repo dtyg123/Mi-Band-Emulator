@@ -8,6 +8,9 @@ use eframe::egui::{self, Color32, ScrollArea, TextStyle, Ui};
 
 const SIMULATOR_ROWS: usize = 160;
 const FIRMWARE_ROWS: usize = 480;
+/// Byte budget per history so short lines still fill the row window and
+/// long lines cannot retain megabytes of text.
+const HISTORY_BYTES: usize = 256 * 1024;
 const LINE_BYTES: usize = 2048;
 const REFRESH_INTERVAL: Duration = Duration::from_millis(80);
 
@@ -18,7 +21,9 @@ pub(crate) struct LogBuffer(Arc<Mutex<History>>);
 #[derive(Default)]
 struct History {
     simulator: VecDeque<Row>,
+    simulator_bytes: usize,
     firmware: VecDeque<Row>,
+    firmware_bytes: usize,
     input: FirmwareInput,
     next_sequence: u64,
 }
@@ -95,12 +100,21 @@ impl LogBuffer {
         let mut history = self.lock();
         let History {
             simulator,
+            simulator_bytes,
             next_sequence,
             ..
         } = &mut *history;
         for part in text.as_bytes().split_inclusive(is_line_break) {
             if let Some((bytes, _)) = line_part(part, &mut after_cr) {
-                store(simulator, SIMULATOR_ROWS, next_sequence, kind, bytes, false);
+                store(
+                    simulator,
+                    simulator_bytes,
+                    SIMULATOR_ROWS,
+                    next_sequence,
+                    kind,
+                    bytes,
+                    false,
+                );
             }
         }
     }
@@ -113,6 +127,7 @@ impl LogBuffer {
         let mut history = self.lock();
         let History {
             firmware,
+            firmware_bytes,
             input,
             next_sequence,
             ..
@@ -125,6 +140,7 @@ impl LogBuffer {
                 // A complete line in one callback can be decoded directly.
                 store(
                     firmware,
+                    firmware_bytes,
                     FIRMWARE_ROWS,
                     next_sequence,
                     Kind::Firmware,
@@ -139,6 +155,7 @@ impl LogBuffer {
             if finished {
                 store(
                     firmware,
+                    firmware_bytes,
                     FIRMWARE_ROWS,
                     next_sequence,
                     Kind::Firmware,
@@ -184,6 +201,7 @@ fn line_part<'a>(part: &'a [u8], after_cr: &mut bool) -> Option<(&'a [u8], bool)
 
 fn store(
     queue: &mut VecDeque<Row>,
+    bytes_used: &mut usize,
     limit: usize,
     next_sequence: &mut u64,
     kind: Kind,
@@ -224,14 +242,17 @@ fn store(
         text.push('…');
     }
 
-    if queue.len() == limit {
-        queue.pop_front();
+    let size = text.len();
+    while !queue.is_empty() && (queue.len() >= limit || *bytes_used + size > HISTORY_BYTES) {
+        let Some(old) = queue.pop_front() else { break };
+        *bytes_used = bytes_used.saturating_sub(old.text.len());
     }
     queue.push_back(Row {
         sequence: *next_sequence,
         kind,
         text: Arc::new(text),
     });
+    *bytes_used += size;
     *next_sequence += 1;
 }
 
@@ -266,7 +287,9 @@ impl History {
 
     fn clear(&mut self) {
         self.simulator.clear();
+        self.simulator_bytes = 0;
         self.firmware.clear();
+        self.firmware_bytes = 0;
         self.input.reset();
     }
 }
@@ -467,6 +490,19 @@ mod tests {
                 "[固件] next"
             ]
         );
+    }
+
+    #[test]
+    fn byte_budget_evicts_oldest_long_lines() {
+        let log = LogBuffer::default();
+        let line = "x".repeat(LINE_BYTES);
+        for _ in 0..120 {
+            log.firmware(format!("{line}\n").as_bytes());
+        }
+        let rows = messages(&log);
+        assert!(rows.len() < 200, "long lines must be evicted earlier than row limit");
+        assert!(rows.len() * (LINE_BYTES + 9) <= HISTORY_BYTES);
+        assert_eq!(rows.last().unwrap().len(), "[固件] ".len() + LINE_BYTES);
     }
 
     #[test]

@@ -325,6 +325,11 @@ impl GuiHub {
         self.close_requested.load(Ordering::Acquire)
     }
 
+    /// A background tab still steps, but at a reduced rate.
+    pub(crate) fn is_visible(&self) -> bool {
+        self.visible.load(Ordering::Relaxed)
+    }
+
     fn set_repaint_ctx(&self, ctx: Context) {
         let mut slot = self
             .repaint_ctx
@@ -1074,14 +1079,22 @@ impl BootFade {
         Self {
             sequence: None,
             playing: false,
-            current: vec![0; FRAME_BYTES],
-            from: vec![0; FRAME_BYTES],
+            current: Vec::new(),
+            from: Vec::new(),
             start: now,
             last: now,
             duration: 0.0,
             running: false,
             updates: 0,
             active: Duration::ZERO,
+        }
+    }
+
+    /// Allocates the two full-frame buffers only once a boot logo is found.
+    fn ensure_buffers(&mut self) {
+        if self.current.len() != FRAME_BYTES {
+            self.current = vec![0; FRAME_BYTES];
+            self.from = vec![0; FRAME_BYTES];
         }
     }
 
@@ -1109,6 +1122,7 @@ impl BootFade {
         let Some(peak) = Self::logo_peak(pixels) else {
             return false;
         };
+        self.ensure_buffers();
         if let Some(sequence) = &self.sequence {
             if sequence
                 .0
@@ -1146,6 +1160,9 @@ impl BootFade {
     }
 
     fn advance(&mut self, target: &[u8]) -> bool {
+        if self.current.len() != FRAME_BYTES || target.len() != FRAME_BYTES {
+            return false;
+        }
         let now = Instant::now();
         let elapsed = now.duration_since(self.start).as_secs_f32();
         if let Some(sequence) = &self.sequence {
@@ -1223,6 +1240,21 @@ impl Scroll {
     // cannot be mistaken for movement. Verify the actual overlap as well.
     fn between(old: &[u8], new: &[u8]) -> Option<Self> {
         if old.len() != FRAME_BYTES || new.len() != FRAME_BYTES {
+            return None;
+        }
+        // A scroll moves at least 20 unique rows, so a frame that changes fewer
+        // rows than that can never match. This cheap scan rejects ordinary
+        // in-place updates before hashing every row of both frames.
+        let mut differing = 0usize;
+        for (a, b) in old.chunks_exact(ROW).zip(new.chunks_exact(ROW)) {
+            if a != b {
+                differing += 1;
+                if differing >= 20 {
+                    break;
+                }
+            }
+        }
+        if differing < 20 {
             return None;
         }
         let mut rows = std::collections::HashMap::new();
