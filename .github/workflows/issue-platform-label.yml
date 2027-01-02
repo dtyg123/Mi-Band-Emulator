@@ -1,0 +1,55 @@
+name: Issue platform label
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const body = context.payload.issue.body || "";
+            const rules = [
+              { pattern: /Windows x64/i, name: "platform: windows", color: "0075ca", description: "Windows 桌面端" },
+              { pattern: /Linux x64/i, name: "platform: linux", color: "fbca04", description: "Linux 桌面端" },
+              { pattern: /macOS ARM64/i, name: "platform: macos", color: "5319e7", description: "macOS 桌面端" },
+              { pattern: /Android ARM64/i, name: "platform: android", color: "3ddc84", description: "Android 端" },
+              { pattern: /固件行为\s*\/\s*兼容性/, name: "firmware", color: "8250df", description: "固件行为或兼容性" },
+            ];
+            const wanted = rules.filter((rule) => rule.pattern.test(body));
+            if (wanted.length === 0) return;
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.issue.number;
+
+            const existing = new Set();
+            const perPage = 100;
+            for (let page = 1; ; page += 1) {
+              const res = await github.rest.issues.listLabelsForRepo({ owner, repo, per_page: perPage, page });
+              for (const label of res.data) existing.add(label.name);
+              if (res.data.length < perPage) break;
+            }
+
+            for (const item of wanted) {
+              if (!existing.has(item.name)) {
+                try {
+                  await github.rest.issues.createLabel({
+                    owner, repo, name: item.name, color: item.color, description: item.description,
+                  });
+                  existing.add(item.name);
+                } catch (error) {
+                  if (error.status !== 422) throw error;
+                }
+              }
+            }
+
+            await github.rest.issues.addLabels({
+              owner, repo, issue_number, labels: wanted.map((item) => item.name),
+            });
