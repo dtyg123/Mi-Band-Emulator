@@ -281,7 +281,7 @@ jobs:
 
       # 规则：
       # - 正式版：rust/desktop/Cargo.toml 的 version 对应的 v 标签不存在时发布 v<version>；
-      # - 测试版：距上一个 tag 每累计 100 个提交，自动发布 v0.0.0-dev-<运行编号> 预发行版；
+      # - 测试版：距上一个 tag 每累计 100 个提交，自动发布 v<最新正式版+1>-dev-<运行编号> 预发行版；
       # - 推送 v* 标签时直接使用该标签发正式版。
       - name: Determine release target
         id: target
@@ -309,7 +309,14 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "tag=v0.0.0-dev-$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          # 测试版本号 = 最新正式版 +1（patch）-dev-<运行编号>；无正式版时基于 Cargo.toml 版本。
+          stable="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+          base="${stable#v}"
+          if [[ -z "$base" ]]; then
+            base="$version"
+          fi
+          IFS=. read -r major minor patch <<< "$base"
+          echo "tag=v$major.$minor.$((patch + 1))-dev-$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
           echo "prerelease=true" >> "$GITHUB_OUTPUT"
 
       - name: Create release and upload artifacts
@@ -325,7 +332,7 @@ jobs:
             Windows x64 直接运行 EXE。Linux x64 和 macOS ARM64 下载可执行文件后，先用 `chmod +x 文件名` 赋予执行权限。Android ARM64 的 APK 需要维护者签名后才能安装。
             首次使用请自行准备 N67CN 3.1.175 完整系统 .bin。
             更新内容、本次发版贡献者、新贡献者与完整变更列表（Full Changelog）由 GitHub 自动生成于下方。
-            `v0.0.0-dev-N` 为自动发布的测试版（预发行），距上一个发版每累计 100 个提交发布一次；将 `rust/desktop/Cargo.toml` 的 `version` 提升为新号并推送到 main，即自动发布正式版。
+            `v<最新正式版+1>-dev-N` 为自动发布的测试版（预发行），距上一个发版每累计 100 个提交发布一次；将 `rust/desktop/Cargo.toml` 的 `version` 提升为新号并推送到 main，即自动发布正式版。
           files: |
             release-assets/mi-band-emulator-windows-x64.exe
             release-assets/mi-band-emulator-linux-x64
