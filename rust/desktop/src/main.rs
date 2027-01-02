@@ -346,7 +346,12 @@ fn run_engine(
     let mut report_steps = 0_u64;
     let mut pending_companion = 0;
     let mut power = PowerState::Running;
-    let mut last_battery = None;
+    // Battery state is pushed after user input or once per second while
+    // simulated charging runs; idle boards never poll it.
+    let mut last_battery = engine.battery_state();
+    hub.set_battery_state(last_battery);
+    let mut battery_dirty = false;
+    let mut battery_tick = Instant::now();
     let mut install_status = InstallStatus::Idle;
     let mut log_cursor = 0;
     let mut files = files::Manager::default();
@@ -355,6 +360,9 @@ fn run_engine(
         while let Ok(event) = events.try_recv() {
             if matches!(event, GuiEvent::Link(_) | GuiEvent::Steps(_) | GuiEvent::Goal(_) | GuiEvent::Find(_)) {
                 pending_companion += 1;
+            }
+            if matches!(event, GuiEvent::Battery(_)) {
+                battery_dirty = true;
             }
             match event {
                 GuiEvent::ReturnToLauncher => {
@@ -429,6 +437,7 @@ fn run_engine(
                     engine.simulate_pairing(*sx != 0);
                 } else if *code == 0x41 {
                     engine.set_battery_bridge((*sx >= 0).then(|| (*sx).min(100) as u8));
+                    battery_dirty = true;
                 } else if *code == 0x42 {
                     engine.set_time_bridge((*sx >= 0).then_some(i64::from(*sx)));
                 } else if *code == 67 {
@@ -499,10 +508,17 @@ fn run_engine(
             hub.set_install_status(InstallStatus::Failed(format!("手环引擎停止：{reason}")));
             return Err(reason);
         }
-        let battery = engine.battery_state();
-        if battery != last_battery {
-            last_battery = battery;
-            hub.set_battery_state(battery);
+        if battery_dirty
+            || (matches!(last_battery, Some((_, true)))
+                && battery_tick.elapsed() >= Duration::from_secs(1))
+        {
+            battery_dirty = false;
+            battery_tick = Instant::now();
+            let battery = engine.battery_state();
+            if battery != last_battery {
+                last_battery = battery;
+                hub.set_battery_state(battery);
+            }
         }
         let mut save_now = false;
         if let Some(result) = engine.take_file_result() {
