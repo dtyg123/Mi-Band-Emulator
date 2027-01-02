@@ -8,7 +8,7 @@ use std::{
     fs::File,
     io::Write,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::mpsc,
     time::Duration,
 };
 
@@ -17,6 +17,8 @@ enum HostResult {
     Import(String, Upload),
     Selection(VecDeque<PathBuf>),
     Exported(PathBuf),
+    ExportTarget(PathBuf),
+    Opened(PathBuf),
 }
 
 #[derive(Default)]
@@ -41,13 +43,13 @@ pub(super) struct Manager {
     reset_scroll: bool,
     message: String,
     error: String,
-    preview: Option<Arc<Vec<u8>>>,
-    page: usize,
     queued: VecDeque<PathBuf>,
     pending: Option<Request>,
     host: Option<mpsc::Receiver<Result<HostResult, String>>>,
     attempted: bool,
     offer_user_dir: bool,
+    opened_files: Vec<PathBuf>,
+    export_target: Option<PathBuf>,
 }
 
 impl Manager {
@@ -57,11 +59,10 @@ impl Manager {
 
     fn clear_selection(&mut self) {
         self.form = Form::Browse;
-        self.preview = None;
-        self.page = 0;
         self.selected = None;
         self.name.clear();
         self.error.clear();
+        self.export_target = None;
     }
 
     fn send(&mut self, hub: &GuiHub, request: Request) {
@@ -87,12 +88,29 @@ impl Manager {
             match result {
                 Ok(HostResult::Cancelled) => (),
                 Ok(HostResult::Selection(paths)) => self.queued = paths,
+                Ok(HostResult::ExportTarget(path)) => {
+                    let guest_path = self
+                        .selected
+                        .and_then(|index| self.entries.get(index))
+                        .and_then(|entry| child(&self.path, &entry.name).ok());
+                    match guest_path {
+                        Some(guest_path) => {
+                            self.export_target = Some(path);
+                            self.send(hub, Request::Read(guest_path));
+                        }
+                        None => self.error = "无法定位要导出的手环文件".into(),
+                    }
+                }
                 Ok(HostResult::Import(name, bytes)) => {
                     self.clear_selection();
                     self.name = name;
                     self.form = Form::Import(bytes);
                 }
                 Ok(HostResult::Exported(p)) => self.message = format!("已导出到 {}", p.display()),
+                Ok(HostResult::Opened(path)) => {
+                    self.opened_files.push(path);
+                    self.message = "已使用系统默认应用打开文件".into();
+                }
                 Err(error) => {
                     self.queued.clear();
                     self.error = error;
@@ -105,7 +123,9 @@ impl Manager {
             }
             return;
         }
-        let Some(reply) = hub.take_files() else { return };
+        let Some(reply) = hub.take_files() else {
+            return;
+        };
         let request = self.pending.take().unwrap();
         match reply {
             Ok(Reply::Entries(entries)) => {
@@ -120,7 +140,18 @@ impl Manager {
                 self.update_filter();
                 self.next_import();
             }
-            Ok(Reply::Data(bytes)) => self.preview = Some(Arc::new(bytes)),
+            Ok(Reply::Data(bytes)) => {
+                let Request::Read(path) = request else { return };
+                if let Some(target) = self.export_target.take() {
+                    self.host_task(move || export(&target, &bytes));
+                    return;
+                }
+                let name = Path::new(&path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "手环文件".into());
+                self.host_task(move || open_guest_file(&name, &bytes));
+            }
             Ok(Reply::Changed) => {
                 let path = if matches!(&request, Request::CreateDir(p) if p == USER) {
                     USER.to_owned()
@@ -141,6 +172,9 @@ impl Manager {
                 .into();
             }
             Err(error) => {
+                if matches!(&request, Request::Read(_)) {
+                    self.export_target = None;
+                }
                 if let Request::List(path) = request {
                     self.queued.clear();
                     self.offer_user_dir = path == USER;
@@ -154,9 +188,11 @@ impl Manager {
         self.error.clear();
         self.message.clear();
         let (tx, rx) = mpsc::channel();
-        match std::thread::Builder::new().name("band-files".into()).spawn(move || {
-            let _ = tx.send(task());
-        }) {
+        match std::thread::Builder::new()
+            .name("band-files".into())
+            .spawn(move || {
+                let _ = tx.send(task());
+            }) {
             Ok(_) => self.host = Some(rx),
             Err(e) => self.error = e.to_string(),
         }
@@ -177,13 +213,19 @@ impl Manager {
         } else if self.path.is_empty() {
             self.error = "请先打开手环目录".into();
         } else {
-            self.queued.extend(files.iter().map(|f| f.path().to_owned()));
+            self.queued
+                .extend(files.iter().map(|f| f.path().to_owned()));
             self.next_import();
         }
     }
 
     /// Returns true when the user wants to see the other simulator tools.
-    pub(super) fn show(&mut self, ui: &mut Ui, hub: &GuiHub, board: n67_core::firmware::Board) -> bool {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        hub: &GuiHub,
+        board: n67_core::firmware::Board,
+    ) -> bool {
         let system = match board {
             n67_core::firmware::Board::N67 => "/system",
             n67_core::firmware::Board::P67 => "/resource",
@@ -202,13 +244,20 @@ impl Manager {
                 if browsing && !self.busy() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("刷新").clicked() {
-                            let path = if self.path.is_empty() { "/" } else { &self.path };
+                            let path = if self.path.is_empty() {
+                                "/"
+                            } else {
+                                &self.path
+                            };
                             self.send(hub, Request::List(path.into()));
                         }
                         ui.menu_button("常用目录", |ui| {
-                            for (name, path) in
-                                [("用户", USER), ("数据", "/data"), ("系统", system), ("临时", "/tmp")]
-                            {
+                            for (name, path) in [
+                                ("用户", USER),
+                                ("数据", "/data"),
+                                ("系统", system),
+                                ("临时", "/tmp"),
+                            ] {
                                 if ui.button(format!("{name}   {path}")).clicked() {
                                     ui.close();
                                     self.send(hub, Request::List(path.into()));
@@ -225,14 +274,19 @@ impl Manager {
                 ui.spinner();
                 ui.label(match &self.pending {
                     Some(Request::List(_)) => "正在读取目录…",
-                    Some(Request::Read(_)) => "正在读取文件…",
+                    Some(Request::Read(_)) => "正在打开文件…",
                     Some(Request::Import(..) | Request::Upload { .. }) => "正在写入手环…",
                     Some(_) => "正在更新手环文件…",
                     None => "正在处理电脑文件…",
                 });
                 if matches!(
                     self.pending,
-                    Some(Request::List(_) | Request::Read(_) | Request::Upload { .. } | Request::Import(..))
+                    Some(
+                        Request::List(_)
+                            | Request::Read(_)
+                            | Request::Upload { .. }
+                            | Request::Import(..)
+                    )
                 ) && ui.button("取消传输").clicked()
                 {
                     self.queued.clear();
@@ -243,25 +297,35 @@ impl Manager {
             return back;
         }
         if !self.error.is_empty() {
-            ui.add(egui::Label::new(RichText::new(&self.error).color(Color32::LIGHT_RED)).truncate())
-                .on_hover_text(&self.error);
+            ui.add(
+                egui::Label::new(RichText::new(&self.error).color(Color32::LIGHT_RED)).truncate(),
+            )
+            .on_hover_text(&self.error);
             if self.offer_user_dir && ui.button("创建用户目录 /data/user").clicked() {
                 self.send(hub, Request::CreateDir(USER.into()));
                 return back;
             }
         } else if !self.message.is_empty() {
-            ui.add(egui::Label::new(RichText::new(&self.message).color(Color32::LIGHT_GREEN)).truncate())
-                .on_hover_text(&self.message);
+            ui.add(
+                egui::Label::new(RichText::new(&self.message).color(Color32::LIGHT_GREEN))
+                    .truncate(),
+            )
+            .on_hover_text(&self.message);
         }
         if browsing {
             self.browse(ui, hub);
         } else {
-            let view = ("file-details", &self.path, self.selected, std::mem::discriminant(&self.form));
+            let view = (
+                "file-details",
+                &self.path,
+                self.selected,
+                std::mem::discriminant(&self.form),
+            );
             egui::ScrollArea::vertical().id_salt(view).show(ui, |ui| {
                 if !matches!(self.form, Form::Browse) {
                     self.edit(ui, hub);
                 } else if let Some(index) = self.selected {
-                    self.details(ui, hub, index);
+                    self.details(ui, index);
                 }
             });
         }
@@ -273,10 +337,9 @@ impl Manager {
         if !self.filter.is_empty() {
             let needle = self.filter.to_lowercase();
             self.matches.extend(
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, entry)| entry.name.to_lowercase().contains(&needle).then_some(i)),
+                self.entries.iter().enumerate().filter_map(|(i, entry)| {
+                    entry.name.to_lowercase().contains(&needle).then_some(i)
+                }),
             );
         }
     }
@@ -306,7 +369,11 @@ impl Manager {
             self.reset_scroll = true;
         });
         let filtered = !self.filter.is_empty();
-        let count = if filtered { self.matches.len() } else { self.entries.len() };
+        let count = if filtered {
+            self.matches.len()
+        } else {
+            self.entries.len()
+        };
         ui.horizontal(|ui| {
             if ui.button("导入文件").clicked() {
                 self.host_task(|| choose(None).map(HostResult::Selection));
@@ -323,11 +390,17 @@ impl Manager {
         if count == 0 {
             ui.add_space(14.);
             ui.vertical_centered(|ui| {
-                ui.weak(if filtered { "没有匹配的文件或文件夹" } else { "此文件夹为空" });
+                ui.weak(if filtered {
+                    "没有匹配的文件或文件夹"
+                } else {
+                    "此文件夹为空"
+                });
             });
             return;
         }
-        let mut list = egui::ScrollArea::vertical().id_salt("file-list").auto_shrink([false, false]);
+        let mut list = egui::ScrollArea::vertical()
+            .id_salt("file-list")
+            .auto_shrink([false, false]);
         if std::mem::take(&mut self.reset_scroll) {
             list = list.vertical_scroll_offset(0.);
         }
@@ -337,11 +410,17 @@ impl Manager {
                 let index = if filtered { self.matches[row] } else { row };
                 let entry = &self.entries[index];
                 match file_row(ui, entry) {
-                    Some(RowAction::Open) if entry.directory => match child(&self.path, &entry.name) {
-                        Ok(path) => self.send(hub, Request::List(path)),
+                    Some(RowAction::Open) if entry.directory => {
+                        match child(&self.path, &entry.name) {
+                            Ok(path) => self.send(hub, Request::List(path)),
+                            Err(e) => self.error = e,
+                        }
+                    }
+                    Some(RowAction::Open) => match child(&self.path, &entry.name) {
+                        Ok(path) => self.send(hub, Request::Read(path)),
                         Err(e) => self.error = e,
                     },
-                    Some(_) => {
+                    Some(RowAction::Manage) => {
                         self.clear_selection();
                         self.message.clear();
                         self.selected = Some(index);
@@ -352,7 +431,7 @@ impl Manager {
         });
     }
 
-    fn details(&mut self, ui: &mut Ui, hub: &GuiHub, index: usize) {
+    fn details(&mut self, ui: &mut Ui, index: usize) {
         if ui.button("返回目录").clicked() {
             self.clear_selection();
             return;
@@ -372,56 +451,15 @@ impl Manager {
         if entry.directory {
             return;
         }
-        if let Some(bytes) = &self.preview {
-            ui.label(format!("{} 字节", bytes.len()));
-            if action(ui, "导出到电脑…") {
-                let name = entry.name.clone();
-                let data = bytes.clone();
-                self.host_task(move || match choose(Some(&name))?.pop_front() {
-                    Some(path) => export(&path, &data),
-                    None => Ok(HostResult::Cancelled),
-                });
-                return;
-            }
-            ui.separator();
-            const PAGE: usize = 4096;
-            if !bytes[..bytes.len().min(PAGE)].contains(&0) {
-                if bytes.len() > PAGE {
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(self.page > 0, Button::new("上一页")).clicked() {
-                            self.page -= 1;
-                        }
-                        ui.label(format!("{} / {}", self.page + 1, bytes.len().div_ceil(PAGE)));
-                        if ui
-                            .add_enabled((self.page + 1) * PAGE < bytes.len(), Button::new("下一页"))
-                            .clicked()
-                        {
-                            self.page += 1;
-                        }
-                    });
-                }
-                let boundary = |i: usize| {
-                    let mut pos = i;
-                    while pos < (i + 3).min(bytes.len()) && bytes[pos] & 0xc0 == 0x80 {
-                        pos += 1;
-                    }
-                    pos
-                };
-                let text =
-                    &bytes[boundary(self.page * PAGE)..boundary(((self.page + 1) * PAGE).min(bytes.len()))];
-                ui.label(String::from_utf8_lossy(text).as_ref());
-            } else {
-                ui.weak("二进制文件，可导出后查看。");
-            }
-        } else {
-            ui.weak("读取后可预览文本或导出原文件。");
-            if action(ui, "读取与导出") {
-                match child(&self.path, &entry.name) {
-                    Ok(path) => self.send(hub, Request::Read(path)),
-                    Err(e) => self.error = e,
-                }
-            }
+        let name = entry.name.clone();
+        if action(ui, "导出到电脑…") {
+            self.host_task(move || match choose(Some(&name))?.pop_front() {
+                Some(path) => Ok(HostResult::ExportTarget(path)),
+                None => Ok(HostResult::Cancelled),
+            });
+            return;
         }
+        ui.weak("左键点击文件即可使用系统默认应用打开。");
     }
 
     fn edit(&mut self, ui: &mut Ui, hub: &GuiHub) {
@@ -471,13 +509,18 @@ impl Manager {
                 let target = |name: &str| child(&self.path, name);
                 Ok::<_, String>(match &self.form {
                     Form::Folder => Request::CreateDir(target(&self.name)?),
-                    Form::Import(source) => {
-                        Request::Upload { path: target(&self.name)?, source: source.clone(), replace }
+                    Form::Import(source) => Request::Upload {
+                        path: target(&self.name)?,
+                        source: source.clone(),
+                        replace,
+                    },
+                    Form::Rename if replace => Request::ReplaceByRename(
+                        target(&selected.unwrap().name)?,
+                        self.name.clone(),
+                    ),
+                    Form::Rename => {
+                        Request::Rename(target(&selected.unwrap().name)?, self.name.clone())
                     }
-                    Form::Rename if replace => {
-                        Request::ReplaceByRename(target(&selected.unwrap().name)?, self.name.clone())
-                    }
-                    Form::Rename => Request::Rename(target(&selected.unwrap().name)?, self.name.clone()),
                     Form::Delete => {
                         let entry = selected.unwrap();
                         Request::Delete(target(&entry.name)?, entry.directory)
@@ -493,6 +536,14 @@ impl Manager {
             self.form = Form::Browse;
             self.queued.clear();
             self.error.clear();
+        }
+    }
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        for path in self.opened_files.drain(..) {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -540,8 +591,10 @@ fn breadcrumbs(ui: &mut Ui, path: &str) -> Option<String> {
             }
             ui.weak("/");
         }
-        ui.add(egui::Label::new(RichText::new(path.rsplit('/').next().unwrap()).strong()).truncate())
-            .on_hover_text(path);
+        ui.add(
+            egui::Label::new(RichText::new(path.rsplit('/').next().unwrap()).strong()).truncate(),
+        )
+        .on_hover_text(path);
     });
     open
 }
@@ -555,8 +608,11 @@ enum RowAction {
 
 fn file_row(ui: &mut Ui, entry: &Entry) -> Option<RowAction> {
     use egui::{pos2, vec2, Align2, FontId, Rect, Sense};
-    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-    let response = response.on_hover_text(&entry.name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (row, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+    let response = response
+        .on_hover_text(&entry.name)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &entry.name));
     let painter = ui.painter();
     if response.hovered() || response.has_focus() {
@@ -566,7 +622,11 @@ fn file_row(ui: &mut Ui, entry: &Entry) -> Option<RowAction> {
     let secondary = Color32::from_rgb(161, 175, 193);
     let kind = if entry.directory {
         let gold = Color32::from_rgb(245, 184, 78);
-        painter.rect_filled(Rect::from_center_size(center + vec2(-5., -7.), vec2(12., 6.)), 2, gold);
+        painter.rect_filled(
+            Rect::from_center_size(center + vec2(-5., -7.), vec2(12., 6.)),
+            2,
+            gold,
+        );
         painter.rect_filled(Rect::from_center_size(center, vec2(23., 15.)), 3, gold);
         painter.rect_filled(
             Rect::from_center_size(center + vec2(0., 2.), vec2(23., 13.)),
@@ -575,7 +635,11 @@ fn file_row(ui: &mut Ui, entry: &Entry) -> Option<RowAction> {
         );
         "文件夹".to_owned()
     } else {
-        painter.rect_filled(Rect::from_center_size(center, vec2(17., 22.)), 3, Color32::LIGHT_BLUE);
+        painter.rect_filled(
+            Rect::from_center_size(center, vec2(17., 22.)),
+            3,
+            Color32::LIGHT_BLUE,
+        );
         for y in [-4., 0., 4.] {
             painter.line_segment(
                 [center + vec2(-5., y), center + vec2(4., y)],
@@ -591,8 +655,11 @@ fn file_row(ui: &mut Ui, entry: &Entry) -> Option<RowAction> {
     };
     let left = row.left() + 38.;
     let color = ui.visuals().text_color();
-    let mut job =
-        egui::text::LayoutJob::simple_singleline(entry.name.clone(), FontId::proportional(14.), color);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        entry.name.clone(),
+        FontId::proportional(14.),
+        color,
+    );
     job.wrap = egui::text::TextWrapping::truncate_at_width(row.right() - left - 6.);
     painter.galley(pos2(left, row.top() + 3.), painter.layout_job(job), color);
     painter.text(
@@ -602,7 +669,10 @@ fn file_row(ui: &mut Ui, entry: &Entry) -> Option<RowAction> {
         FontId::proportional(11.),
         secondary,
     );
-    painter.line_segment([pos2(left, row.bottom()), row.right_bottom()], (1., Color32::from_gray(48)));
+    painter.line_segment(
+        [pos2(left, row.bottom()), row.right_bottom()],
+        (1., Color32::from_gray(48)),
+    );
     if response.secondary_clicked() {
         Some(RowAction::Manage)
     } else if response.clicked() {
@@ -615,7 +685,10 @@ fn file_row(ui: &mut Ui, entry: &Entry) -> Option<RowAction> {
 fn read_host(path: &Path) -> Result<HostResult, String> {
     let file = File::open(path).map_err(|e| format!("无法读取文件：{e}"))?;
     Ok(HostResult::Import(
-        path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
         Upload::new(file)?,
     ))
 }
@@ -637,6 +710,98 @@ fn export(path: &Path, bytes: &[u8]) -> Result<HostResult, String> {
         return Err(format!("导出失败：{error}"));
     }
     Ok(HostResult::Exported(path.into()))
+}
+
+fn host_file_name(name: &str) -> String {
+    let mut safe: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    while safe.ends_with(' ') || safe.ends_with('.') {
+        safe.pop();
+    }
+    if safe.is_empty() || safe == "." || safe == ".." {
+        "band-file".into()
+    } else {
+        safe
+    }
+}
+
+fn open_guest_file(name: &str, bytes: &[u8]) -> Result<HostResult, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let path = std::env::temp_dir().join(format!(
+        "n67sim-open-{}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+        host_file_name(name)
+    ));
+    let mut file = File::create_new(&path).map_err(|e| format!("无法创建临时文件：{e}"))?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("无法准备打开文件：{error}"));
+    }
+    if let Err(error) = open_default(&path) {
+        let _ = std::fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(HostResult::Opened(path))
+}
+
+#[cfg(windows)]
+fn open_default(path: &Path) -> Result<(), String> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let operation: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as usize) <= 32 {
+        Err("系统没有可用于打开此文件的默认应用".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_default(path: &Path) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法调用系统默认应用：{e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn open_default(path: &Path) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法调用系统默认应用：{e}"))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
+fn open_default(_: &Path) -> Result<(), String> {
+    Err("当前平台不支持调用系统默认应用".into())
 }
 
 #[cfg(windows)]
@@ -664,7 +829,11 @@ fn choose(save: Option<&str>) -> Result<VecDeque<PathBuf>, String> {
         Flags: OFN_EXPLORER
             | OFN_PATHMUSTEXIST
             | OFN_NOCHANGEDIR
-            | if save.is_none() { OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT } else { OFN_OVERWRITEPROMPT },
+            | if save.is_none() {
+                OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT
+            } else {
+                OFN_OVERWRITEPROMPT
+            },
         ..Default::default()
     };
     // The UTF-16 strings and the output buffer outlive both synchronous calls.
@@ -681,7 +850,10 @@ fn choose(save: Option<&str>) -> Result<VecDeque<PathBuf>, String> {
             code => Err(format!("文件选择器错误（0x{code:04X}）")),
         };
     }
-    let mut parts = buf.split(|&c| c == 0).take_while(|part| !part.is_empty()).map(OsString::from_wide);
+    let mut parts = buf
+        .split(|&c| c == 0)
+        .take_while(|part| !part.is_empty())
+        .map(OsString::from_wide);
     let first = PathBuf::from(parts.next().ok_or("未选择文件")?);
     if save.is_none()
         && usize::from(dialog.nFileOffset) > buf.iter().position(|&c| c == 0).unwrap_or(buf.len())
@@ -715,6 +887,7 @@ fn choose(save: Option<&str>) -> Result<VecDeque<PathBuf>, String> {
 mod tests {
     use super::*;
     use crate::gui::GuiEvent;
+    use std::sync::Arc;
 
     #[test]
     fn root_list_renders_real_names_in_a_narrow_panel_and_filters_by_original_index() {
@@ -724,7 +897,10 @@ mod tests {
         crate::companion::install_test_font(&ctx);
         let draw = |manager: &mut Manager| {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(272., 280.))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(272., 280.),
+                )),
                 ..Default::default()
             };
             let output = ctx.run_ui(input, |ui| {
@@ -734,21 +910,39 @@ mod tests {
                 .shapes
                 .into_iter()
                 .filter_map(|shape| {
-                    let egui::Shape::Text(t) = shape.shape else { return None };
+                    let egui::Shape::Text(t) = shape.shape else {
+                        return None;
+                    };
                     let rect = t.galley.rect.translate(t.pos.to_vec2());
-                    assert!(rect.left() >= 0. && rect.right() <= 272., "{}: {rect:?}", t.galley.text());
+                    assert!(
+                        rect.left() >= 0. && rect.right() <= 272.,
+                        "{}: {rect:?}",
+                        t.galley.text()
+                    );
                     Some(t.galley.text().to_owned())
                 })
                 .collect::<Vec<_>>()
         };
         draw(&mut manager);
-        assert_eq!(events.try_recv().unwrap(), GuiEvent::Files(Request::List("/".into())));
-        let mut entries = vec![Entry { name: "data".into(), directory: true }];
-        entries.extend((0..2051).map(|n| Entry { name: format!("记录{n}.TXT"), directory: false }));
+        assert_eq!(
+            events.try_recv().unwrap(),
+            GuiEvent::Files(Request::List("/".into()))
+        );
+        let mut entries = vec![Entry {
+            name: "data".into(),
+            directory: true,
+        }];
+        entries.extend((0..2051).map(|n| Entry {
+            name: format!("记录{n}.TXT"),
+            directory: false,
+        }));
         hub.finish_files(Ok(Reply::Entries(entries)));
         let labels = draw(&mut manager);
         for expected in ["根目录  /", "data", "文件夹", "记录0.TXT", "TXT 文件"] {
-            assert!(labels.iter().any(|s| s == expected), "{expected}: {labels:?}");
+            assert!(
+                labels.iter().any(|s| s == expected),
+                "{expected}: {labels:?}"
+            );
         }
         assert!(!labels.iter().any(|s| s == "管理"));
         assert!(labels.len() < 50, "only visible rows should be painted");
@@ -765,14 +959,19 @@ mod tests {
         assert_eq!(parent_dir("/data"), "/");
         assert_eq!(parent_dir("/data/用户/目录"), "/data/用户");
         let (hub, _events) = GuiHub::new();
-        let mut manager = Manager { path: "/data".into(), filter: "abc".into(), ..Default::default() };
+        let mut manager = Manager::default();
+        manager.path = "/data".into();
+        manager.filter = "abc".into();
         manager.send(&hub, Request::List("/data/locked".into()));
         hub.finish_files(Err("无法访问".into()));
         manager.poll(&hub);
         assert_eq!(manager.path, "/data");
         assert_eq!(manager.filter, "abc");
         manager.send(&hub, Request::List("/data".into()));
-        hub.finish_files(Ok(Reply::Entries(vec![Entry { name: "ABC".into(), directory: true }])));
+        hub.finish_files(Ok(Reply::Entries(vec![Entry {
+            name: "ABC".into(),
+            directory: true,
+        }])));
         manager.poll(&hub);
         assert_eq!(manager.matches, [0]);
         manager.send(&hub, Request::List("/data/ABC".into()));
@@ -790,16 +989,23 @@ mod tests {
         a.send(&left, Request::List(USER.into()));
         a.send(&left, Request::List("/system".into()));
         b.send(&right, Request::List("/data".into()));
-        assert_eq!(l.recv().unwrap(), GuiEvent::Files(Request::List(USER.into())));
+        assert_eq!(
+            l.recv().unwrap(),
+            GuiEvent::Files(Request::List(USER.into()))
+        );
         assert!(l.try_recv().is_err());
-        assert_eq!(r.recv().unwrap(), GuiEvent::Files(Request::List("/data".into())));
+        assert_eq!(
+            r.recv().unwrap(),
+            GuiEvent::Files(Request::List("/data".into()))
+        );
         right.finish_files(Ok(Reply::Entries(vec![])));
         a.poll(&left);
         b.poll(&right);
         assert!(a.busy());
         assert_eq!(b.path, "/data");
         left.finish_files(Ok(Reply::Entries(vec![Entry {
-            name: "当前手环.txt".into(), directory: false
+            name: "当前手环.txt".into(),
+            directory: false,
         }])));
         a.poll(&left);
         assert_eq!(a.entries.len(), 1);
@@ -821,7 +1027,8 @@ mod tests {
         }
         let files: [DroppedFileHandle; 2] = [Arc::new(LocalFile), Arc::new(LocalFile)];
         let (hub, events) = GuiHub::new();
-        let mut manager = Manager { path: "/system".into(), ..Default::default() };
+        let mut manager = Manager::default();
+        manager.path = "/system".into();
         manager.drop_files(&files);
         assert!(manager.busy());
         assert_eq!(manager.queued.len(), 1);
@@ -842,19 +1049,28 @@ mod tests {
     fn failed_import_keeps_confirmation_and_success_refreshes_only_its_directory() {
         let (hub, events) = GuiHub::new();
         let data = Upload::new(File::open("Cargo.toml").unwrap()).unwrap();
-        let mut m = Manager {
-            path: USER.into(),
-            name: "test".into(),
-            form: Form::Import(data.clone()),
-            ..Default::default()
-        };
+        let mut m = Manager::default();
+        m.path = USER.into();
+        m.name = "test".into();
+        m.form = Form::Import(data.clone());
         for success in [false, true] {
             m.send(
                 &hub,
-                Request::Upload { path: child(USER, &m.name).unwrap(), source: data.clone(), replace: false },
+                Request::Upload {
+                    path: child(USER, &m.name).unwrap(),
+                    source: data.clone(),
+                    replace: false,
+                },
             );
-            assert!(matches!(events.try_recv(), Ok(GuiEvent::Files(Request::Upload { .. }))));
-            hub.finish_files(if success { Ok(Reply::Changed) } else { Err("同名文件".into()) });
+            assert!(matches!(
+                events.try_recv(),
+                Ok(GuiEvent::Files(Request::Upload { .. }))
+            ));
+            hub.finish_files(if success {
+                Ok(Reply::Changed)
+            } else {
+                Err("同名文件".into())
+            });
             m.poll(&hub);
             if !success {
                 assert!(matches!(m.form, Form::Import(_)) && !m.error.is_empty());
@@ -863,7 +1079,10 @@ mod tests {
             }
         }
         assert!(matches!(m.form, Form::Browse));
-        assert_eq!(events.try_recv().unwrap(), GuiEvent::Files(Request::List(USER.into())));
+        assert_eq!(
+            events.try_recv().unwrap(),
+            GuiEvent::Files(Request::List(USER.into()))
+        );
     }
 
     #[test]
@@ -878,10 +1097,18 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), [0]);
         let size = 16 * 1024 * 1024 + 1;
         File::create(&file).unwrap().set_len(size).unwrap();
-        let HostResult::Import(name, read) = read_host(&file).unwrap() else { panic!() };
+        let HostResult::Import(name, read) = read_host(&file).unwrap() else {
+            panic!()
+        };
         assert_eq!(name, "测试 1.bin");
         assert_eq!(read.size(), size);
         drop(read);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn host_file_name_keeps_extension_and_removes_path_separators() {
+        assert_eq!(host_file_name("目录/报告 1.txt"), "目录_报告 1.txt");
+        assert_eq!(host_file_name("..."), "band-file");
     }
 }
