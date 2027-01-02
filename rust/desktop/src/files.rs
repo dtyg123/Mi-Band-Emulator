@@ -6,14 +6,14 @@ use crate::Engine;
 use n67_core::engine::files::Response;
 use server::Server;
 use std::{sync::mpsc, thread};
-use tokio::sync::oneshot;
+use vfs::Reply;
 
 /// Owned by run_engine, never shared across tabs, reboots or save slots.
 #[derive(Default)]
 pub(super) struct Manager {
     server: Option<Server>,
     shell: Option<Shell>,
-    pending: Option<oneshot::Sender<Response>>,
+    pending: Option<Reply>,
 }
 
 impl Manager {
@@ -39,9 +39,9 @@ impl Manager {
     }
 
     pub fn poll(&mut self, engine: &mut Engine) -> Result<(), String> {
-        let Some(server) = &mut self.server else {
+        if self.server.is_none() {
             return Ok(());
-        };
+        }
         if let Some(shell) = &self.shell {
             match shell.errors.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => (),
@@ -57,19 +57,26 @@ impl Manager {
             if reply.is_closed() {
                 engine.cancel_file_transfer();
             }
-        } else if let Ok((request, reply)) = server.requests.try_recv() {
-            if !reply.is_closed() {
-                match engine.request_files(request) {
-                    Ok(()) => self.pending = Some(reply),
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
+            return Ok(());
+        }
+        let received = self.server.as_ref().map(|server| server.requests.try_recv());
+        match received {
+            Some(Ok((request, reply))) => {
+                if !reply.is_closed() {
+                    match engine.request_files(request) {
+                        Ok(()) => self.pending = Some(reply),
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
                     }
                 }
             }
-        } else if server.requests.is_closed() {
-            self.server = None;
-            self.shell = None;
-            return Err("手环文件连接已断开，请重新按 F12。".into());
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.server = None;
+                self.shell = None;
+                return Err("手环文件连接已断开，请重新按 F12。".into());
+            }
         }
         Ok(())
     }
