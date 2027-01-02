@@ -194,22 +194,12 @@ jobs:
           "$ARTIFACT" --license | grep -F 'MIT License'
 
       - name: Upload build files
-        id: upload
         uses: actions/upload-artifact@v7
         with:
           # Raw uploads use the single input file's basename as the artifact name.
           path: ${{ steps.apk.outputs.path || env.ARTIFACT }}
           archive: false
           if-no-files-found: error
-
-      - name: 下载本次构建
-        shell: bash
-        run: |
-          echo '### [下载 ${{ matrix.platform }} 构建文件](${{ steps.upload.outputs.artifact-url }})' >> "$GITHUB_STEP_SUMMARY"
-          if [[ '${{ matrix.suffix }}' == '' ]]; then
-            echo "在下载目录运行：\`chmod +x ${ARTIFACT##*/} && ./${ARTIFACT##*/}\`" >> "$GITHUB_STEP_SUMMARY"
-          fi
-          echo '首次使用请导入自己的 N67CN 3.1.175 完整系统 .bin。' >> "$GITHUB_STEP_SUMMARY"
 
   release:
     name: 发布 GitHub Release

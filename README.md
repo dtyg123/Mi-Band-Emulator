@@ -25,7 +25,7 @@
 
 **方式二：Actions 构建产物**
 
-登录 GitHub，打开[最近一次成功的 `main` 构建](https://github.com/dtyg123/Mi-Band-Emulator/actions/workflows/release.yml)，在运行摘要或 Artifacts 中选择对应平台的文件。每个平台只需下载一个文件，无需解压。文件有保留期限。
+登录 GitHub，打开[最近一次成功的 `main` 构建](https://github.com/dtyg123/Mi-Band-Emulator/actions/workflows/release.yml)，在页面底部的 Artifacts 中下载对应平台的文件。每个平台只需下载一个文件，无需解压。文件有保留期限。
 
 | 平台 | 下载文件 | 启动方式 |
 | --- | --- | --- |
