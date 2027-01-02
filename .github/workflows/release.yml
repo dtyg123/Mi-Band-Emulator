@@ -172,7 +172,7 @@ jobs:
   build:
     name: 构建 / ${{ matrix.platform }}
     needs: [check, changes]
-    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true'
     strategy: *platforms
     runs-on: ${{ matrix.os }}
     env:
