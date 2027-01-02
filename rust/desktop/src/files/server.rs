@@ -7,10 +7,10 @@ use std::{
     net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -18,31 +18,24 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEAD_BYTES: usize = 32 * 1024;
 const MAX_LINE_BYTES: usize = 8 * 1024;
 const MAX_XML_BODY: usize = 256 * 1024;
-const MAX_LOCKS: usize = 64;
 const DAV_NS: &str = "DAV:";
 const MS_NS: &str = "urn:schemas-microsoft-com:";
 const ALLOW_METHODS: &str =
-    "OPTIONS, GET, HEAD, PROPFIND, PUT, DELETE, MKCOL, MOVE, COPY, LOCK, UNLOCK, PROPPATCH";
-const SUPPORTED_LOCK: &str = "<D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry><D:lockentry><D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>";
+    "OPTIONS, GET, HEAD, PROPFIND, PUT, DELETE, MKCOL, MOVE, COPY, PROPPATCH";
 
 pub(super) struct Server {
     pub port: u16,
     pub share: String,
     pub requests: mpsc::Receiver<Call>,
-    state: Arc<State>,
-    accept: Option<JoinHandle<()>>,
-}
-
-struct State {
     stopped: Arc<AtomicBool>,
-    locks: Mutex<Vec<LockEntry>>,
+    accept: Option<JoinHandle<()>>,
 }
 
 struct Ctx {
     host: String,
     share: String,
     guest: Guest,
-    state: Arc<State>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -55,24 +48,20 @@ impl Server {
         let share = format!("Band-{:032x}", u128::from_le_bytes(nonce));
         let (sender, requests) = mpsc::sync_channel(1);
         let stopped = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(State {
-            stopped: stopped.clone(),
-            locks: Mutex::new(Vec::new()),
-        });
         let ctx = Arc::new(Ctx {
             host: format!("127.0.0.1:{port}"),
             share: share.clone(),
-            guest: Guest::new(sender, stopped),
-            state: state.clone(),
+            guest: Guest::new(sender, stopped.clone()),
+            stopped: stopped.clone(),
         });
         let accept_ctx = ctx.clone();
         let accept = thread::Builder::new()
             .name("band-files".into())
             .spawn(move || {
-                while !accept_ctx.state.stopped.load(Ordering::Relaxed) {
+                while !accept_ctx.stopped.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            if accept_ctx.state.stopped.load(Ordering::Relaxed) {
+                            if accept_ctx.stopped.load(Ordering::Relaxed) {
                                 break;
                             }
                             let ctx = accept_ctx.clone();
@@ -103,7 +92,7 @@ impl Server {
             port,
             share,
             requests,
-            state,
+            stopped,
             accept: Some(accept),
         })
     }
@@ -111,7 +100,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.state.stopped.store(true, Ordering::SeqCst);
+        self.stopped.store(true, Ordering::SeqCst);
         if let Some(handle) = self.accept.take() {
             let _ = handle.join();
         }
@@ -124,7 +113,7 @@ fn handle_connection(stream: TcpStream, ctx: Arc<Ctx>) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let mut reader = BufReader::with_capacity(16 * 1024, stream);
-    if ctx.state.stopped.load(Ordering::Relaxed) {
+    if ctx.stopped.load(Ordering::Relaxed) {
         return Ok(());
     }
     let head = match read_head(&mut reader) {
@@ -493,10 +482,9 @@ enum PathError {
     NotFound,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PathInfo {
     guest: String,
-    collection: bool,
 }
 
 fn percent_decode(segment: &str) -> Result<Vec<u8>, PathError> {
@@ -536,7 +524,6 @@ fn parse_path(raw: &str, share: &str) -> Result<PathInfo, PathError> {
     if raw.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
         return Err(PathError::Bad);
     }
-    let collection = raw.ends_with('/');
     let mut parts: Vec<String> = Vec::new();
     for segment in raw[1..].split('/') {
         if segment.is_empty() {
@@ -570,7 +557,7 @@ fn parse_path(raw: &str, share: &str) -> Result<PathInfo, PathError> {
     } else {
         format!("/{}", rest.join("/"))
     };
-    Ok(PathInfo { guest, collection })
+    Ok(PathInfo { guest })
 }
 
 // Compare decoded guest paths on component boundaries, ignoring a trailing slash.
@@ -915,7 +902,7 @@ fn options_response() -> Response {
     Response {
         status: 200,
         headers: vec![
-            ("DAV".to_owned(), "1, 2".to_owned()),
+            ("DAV".to_owned(), "1".to_owned()),
             ("MS-Author-Via".to_owned(), "DAV".to_owned()),
             ("Allow".to_owned(), ALLOW_METHODS.to_owned()),
         ],
@@ -940,7 +927,6 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
-        206 => "Partial Content",
         207 => "Multi-Status",
         400 => "Bad Request",
         403 => "Forbidden",
@@ -952,7 +938,6 @@ fn reason(status: u16) -> &'static str {
         413 => "Payload Too Large",
         414 => "URI Too Long",
         415 => "Unsupported Media Type",
-        416 => "Range Not Satisfiable",
         417 => "Expectation Failed",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -1131,66 +1116,7 @@ fn dispatch(conn: &mut Conn, path: &PathInfo) -> Response {
         "MOVE" => move_copy(conn, path, true),
         "COPY" => move_copy(conn, path, false),
         "PROPPATCH" => proppatch(conn, path),
-        "LOCK" => lock(conn, path),
-        "UNLOCK" => unlock(conn, path),
         _ => method_not_allowed(),
-    }
-}
-
-enum RangeResult {
-    Ignore,
-    Unsatisfiable,
-    Satisfiable(u64, u64),
-}
-
-fn parse_range(header: &str, len: u64) -> RangeResult {
-    let header = header.trim();
-    let bytes = header.as_bytes();
-    if bytes.len() < 6 || !bytes[..6].eq_ignore_ascii_case(b"bytes=") {
-        return RangeResult::Ignore;
-    }
-    let spec = header[6..].trim();
-    if spec.contains(',') {
-        return RangeResult::Ignore;
-    }
-    let Some((start, end)) = spec.split_once('-') else {
-        return RangeResult::Ignore;
-    };
-    let start = start.trim();
-    let end = end.trim();
-    if start.is_empty() && end.is_empty() {
-        return RangeResult::Ignore;
-    }
-    if len == 0 {
-        return RangeResult::Unsatisfiable;
-    }
-    if start.is_empty() {
-        let Ok(suffix) = end.parse::<u64>() else {
-            return RangeResult::Ignore;
-        };
-        if suffix == 0 {
-            return RangeResult::Unsatisfiable;
-        }
-        RangeResult::Satisfiable(len.saturating_sub(suffix), len - 1)
-    } else {
-        let Ok(first) = start.parse::<u64>() else {
-            return RangeResult::Ignore;
-        };
-        if first >= len {
-            return RangeResult::Unsatisfiable;
-        }
-        let last = if end.is_empty() {
-            len - 1
-        } else {
-            match end.parse::<u64>() {
-                Ok(value) => value.min(len - 1),
-                Err(_) => return RangeResult::Ignore,
-            }
-        };
-        if last < first {
-            return RangeResult::Unsatisfiable;
-        }
-        RangeResult::Satisfiable(first, last)
     }
 }
 
@@ -1201,7 +1127,6 @@ fn base_file_headers(len: u64, etag: &str, modified: &str) -> Vec<(String, Strin
             "application/octet-stream".to_owned(),
         ),
         ("Content-Length".to_owned(), len.to_string()),
-        ("Accept-Ranges".to_owned(), "bytes".to_owned()),
         ("ETag".to_owned(), etag.to_owned()),
         ("Last-Modified".to_owned(), modified.to_owned()),
     ]
@@ -1228,37 +1153,10 @@ fn get(conn: &mut Conn, path: &PathInfo, head: bool) -> Response {
         Ok(data) => data,
         Err(error) => return fs_error(error),
     };
-    let total = data.len() as u64;
-    let mut status = 200;
-    let mut body = data;
-    let mut extra: Vec<(String, String)> = Vec::new();
-    if let Some(range) = conn.head.header("range") {
-        match parse_range(range, total) {
-            RangeResult::Ignore => {}
-            RangeResult::Unsatisfiable => {
-                let mut response = error_response(416);
-                response
-                    .headers
-                    .push(("Content-Range".to_owned(), format!("bytes */{total}")));
-                response.headers.push(("ETag".to_owned(), tag));
-                return response;
-            }
-            RangeResult::Satisfiable(first, last) => {
-                status = 206;
-                extra.push((
-                    "Content-Range".to_owned(),
-                    format!("bytes {first}-{last}/{total}"),
-                ));
-                body = body[first as usize..=last as usize].to_vec();
-            }
-        }
-    }
-    let mut headers = base_file_headers(body.len() as u64, &tag, &modified);
-    headers.extend(extra);
     Response {
-        status,
-        headers,
-        body,
+        status: 200,
+        headers: base_file_headers(data.len() as u64, &tag, &modified),
+        body: data,
     }
 }
 
@@ -1441,75 +1339,23 @@ fn move_copy(conn: &mut Conn, source: &PathInfo, is_move: bool) -> Response {
 }
 
 fn proppatch(conn: &mut Conn, path: &PathInfo) -> Response {
-    let body = match conn.read_body_limited(MAX_XML_BODY) {
-        Ok(body) => body,
-        Err(response) => return response,
-    };
-    let root = match XmlParser::new(&body).parse_document() {
-        Ok(root) => root,
-        Err(()) => return error_response(400),
-    };
-    if root.local != "propertyupdate" || !(root.ns.is_empty() || root.ns == DAV_NS) {
-        return error_response(400);
+    // Attribute writes are not persisted; acknowledge with an empty success
+    // propstat, which keeps Windows Explorer's copy dialogs happy.
+    if let Err(response) = conn.read_body_limited(MAX_XML_BODY) {
+        return response;
     }
     let meta = match conn.stat(&path.guest) {
         Ok(meta) => meta,
         Err(error) => return fs_error(error),
     };
-    let mut ok: Vec<PropName> = Vec::new();
-    let mut forbidden: Vec<PropName> = Vec::new();
-    for action in &root.children {
-        if action.local != "set" && action.local != "remove" {
-            continue;
-        }
-        for prop in &action.children {
-            if prop.local != "prop" {
-                continue;
-            }
-            for item in &prop.children {
-                let key = PropName {
-                    ns: item.ns.clone(),
-                    local: item.local.clone(),
-                };
-                let writable = if key.ns == MS_NS {
-                    key.local.starts_with("Win32")
-                } else if key.ns == DAV_NS || key.ns.is_empty() {
-                    matches!(key.local.as_str(), "displayname" | "getcontentlanguage")
-                } else {
-                    true
-                };
-                if writable {
-                    ok.push(key);
-                } else {
-                    forbidden.push(key);
-                }
-            }
-        }
-    }
     let href = href(&conn.ctx.share, &path.guest, meta.directory);
     let mut xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\" xmlns:Z=\"urn:schemas-microsoft-com:\"><D:response><D:href>",
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+         <D:multistatus xmlns:D=\"DAV:\" xmlns:Z=\"urn:schemas-microsoft-com:\">\
+         <D:response><D:href>",
     );
     xml.push_str(&xml_escape(&href));
-    xml.push_str("</D:href>");
-    if !ok.is_empty() {
-        xml.push_str("<D:propstat><D:prop>");
-        for key in &ok {
-            xml.push_str(&wrap_prop(key, None));
-        }
-        xml.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>");
-    }
-    if !forbidden.is_empty() {
-        xml.push_str("<D:propstat><D:prop>");
-        for key in &forbidden {
-            xml.push_str(&wrap_prop(key, None));
-        }
-        xml.push_str("</D:prop><D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat>");
-    }
-    if ok.is_empty() && forbidden.is_empty() {
-        xml.push_str("<D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>");
-    }
-    xml.push_str("</D:response></D:multistatus>");
+    xml.push_str("</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>");
     xml_response(207, xml)
 }
 
@@ -1523,42 +1369,6 @@ struct PropName {
     local: String,
 }
 
-enum PropfindRequest {
-    AllProp,
-    PropName,
-    Props(Vec<PropName>),
-}
-
-fn parse_propfind(body: &[u8]) -> Result<PropfindRequest, ()> {
-    if body.is_empty() || body.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok(PropfindRequest::AllProp);
-    }
-    let root = XmlParser::new(body).parse_document()?;
-    if root.local != "propfind" || !(root.ns.is_empty() || root.ns == DAV_NS) {
-        return Err(());
-    }
-    for child in &root.children {
-        if child.local == "propname" {
-            return Ok(PropfindRequest::PropName);
-        }
-        if child.local == "allprop" {
-            return Ok(PropfindRequest::AllProp);
-        }
-        if child.local == "prop" {
-            let props = child
-                .children
-                .iter()
-                .map(|item| PropName {
-                    ns: item.ns.clone(),
-                    local: item.local.clone(),
-                })
-                .collect();
-            return Ok(PropfindRequest::Props(props));
-        }
-    }
-    Err(())
-}
-
 fn standard_props(ms: bool) -> Vec<PropName> {
     let mut props: Vec<PropName> = [
         "creationdate",
@@ -1567,9 +1377,7 @@ fn standard_props(ms: bool) -> Vec<PropName> {
         "getcontenttype",
         "getetag",
         "getlastmodified",
-        "lockdiscovery",
         "resourcetype",
-        "supportedlock",
     ]
     .iter()
     .map(|local| PropName {
@@ -1623,18 +1431,11 @@ fn wrap_prop(key: &PropName, inner: Option<&str>) -> String {
     }
 }
 
-fn prop_value(
-    conn: &Conn,
-    guest: &str,
-    display: &str,
-    meta: &Meta,
-    key: &PropName,
-) -> Option<String> {
+fn prop_value(display: &str, meta: &Meta, key: &PropName) -> Option<String> {
     if key.ns == DAV_NS || key.ns.is_empty() {
         Some(match key.local.as_str() {
             "creationdate" => xml_escape(&iso_date(meta.modified)),
             "displayname" => xml_escape(display),
-            "getcontentlanguage" => "en".to_owned(),
             "getcontentlength" => meta.size.to_string(),
             "getcontenttype" => {
                 if meta.directory {
@@ -1645,7 +1446,6 @@ fn prop_value(
             }
             "getetag" => xml_escape(&etag(meta)),
             "getlastmodified" => http_date(meta.modified),
-            "lockdiscovery" => lockdiscovery_inner(conn, guest),
             "resourcetype" => {
                 if meta.directory {
                     "<D:collection/>".to_owned()
@@ -1653,7 +1453,6 @@ fn prop_value(
                     String::new()
                 }
             }
-            "supportedlock" => SUPPORTED_LOCK.to_owned(),
             _ => return None,
         })
     } else if key.ns == MS_NS {
@@ -1708,41 +1507,18 @@ fn append_resource(
     guest: &str,
     display: &str,
     meta: &Meta,
-    request: &PropfindRequest,
     ms_ua: bool,
 ) {
     let href = href(&conn.ctx.share, guest, meta.directory);
-    match request {
-        PropfindRequest::AllProp => {
-            let mut ok = Vec::new();
-            let mut missing = Vec::new();
-            for key in standard_props(ms_ua) {
-                match prop_value(conn, guest, display, meta, &key) {
-                    Some(value) => ok.push((key, Some(value))),
-                    None => missing.push(key),
-                }
-            }
-            append_prop_response(out, &href, &ok, &missing);
-        }
-        PropfindRequest::PropName => {
-            let ok: Vec<(PropName, Option<String>)> = standard_props(ms_ua)
-                .into_iter()
-                .map(|key| (key, None))
-                .collect();
-            append_prop_response(out, &href, &ok, &[]);
-        }
-        PropfindRequest::Props(requested) => {
-            let mut ok = Vec::new();
-            let mut missing = Vec::new();
-            for key in requested {
-                match prop_value(conn, guest, display, meta, key) {
-                    Some(value) => ok.push((key.clone(), Some(value))),
-                    None => missing.push(key.clone()),
-                }
-            }
-            append_prop_response(out, &href, &ok, &missing);
+    let mut ok = Vec::new();
+    let mut missing = Vec::new();
+    for key in standard_props(ms_ua) {
+        match prop_value(display, meta, &key) {
+            Some(value) => ok.push((key, Some(value))),
+            None => missing.push(key),
         }
     }
+    append_prop_response(out, &href, &ok, &missing);
 }
 
 fn propfind(conn: &mut Conn, path: &PathInfo) -> Response {
@@ -1752,14 +1528,11 @@ fn propfind(conn: &mut Conn, path: &PathInfo) -> Response {
         Some(value) if value == "1" || value.eq_ignore_ascii_case("infinity") => 1,
         Some(_) => return error_response(400),
     };
-    let body = match conn.read_body_limited(MAX_XML_BODY) {
-        Ok(body) => body,
-        Err(response) => return response,
-    };
-    let request = match parse_propfind(&body) {
-        Ok(request) => request,
-        Err(()) => return error_response(400),
-    };
+    // Request bodies are ignored: returning every known property is always
+    // protocol-legal, even when the client asked for a subset.
+    if let Err(response) = conn.read_body_limited(MAX_XML_BODY) {
+        return response;
+    }
     let meta = match conn.stat(&path.guest) {
         Ok(meta) => meta,
         Err(error) => return fs_error(error),
@@ -1772,7 +1545,7 @@ fn propfind(conn: &mut Conn, path: &PathInfo) -> Response {
         "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\" xmlns:Z=\"urn:schemas-microsoft-com:\">",
     );
     let display = display_name(&conn.ctx.share, &path.guest);
-    append_resource(conn, &mut xml, &path.guest, &display, &meta, &request, ms_ua);
+    append_resource(conn, &mut xml, &path.guest, &display, &meta, ms_ua);
     if meta.directory && depth > 0 {
         if let Ok(entries) = conn.list(&path.guest) {
             for entry in entries {
@@ -1782,15 +1555,7 @@ fn propfind(conn: &mut Conn, path: &PathInfo) -> Response {
                 let Ok(child_meta) = conn.stat(&child) else {
                     continue;
                 };
-                append_resource(
-                    conn,
-                    &mut xml,
-                    &child,
-                    &entry.name,
-                    &child_meta,
-                    &request,
-                    ms_ua,
-                );
+                append_resource(conn, &mut xml, &child, &entry.name, &child_meta, ms_ua);
             }
         }
     }
@@ -1798,612 +1563,12 @@ fn propfind(conn: &mut Conn, path: &PathInfo) -> Response {
     xml_response(207, xml)
 }
 
-// ---------------------------------------------------------------------------
-// Locks
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct LockEntry {
-    path: String,
-    href: String,
-    token: String,
-    shared: bool,
-    depth_infinity: bool,
-    timeout: u64,
-    expires: Instant,
-    owner: Option<String>,
-}
-
-fn lock_applies(lock_path: &str, guest: &str) -> bool {
-    lock_path == guest
-        || lock_path == "/"
-        || guest
-            .strip_prefix(lock_path)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-fn locks_for(state: &State, guest: &str) -> Vec<LockEntry> {
-    let now = Instant::now();
-    let mut locks = state.locks.lock().unwrap_or_else(|e| e.into_inner());
-    locks.retain(|lock| lock.expires > now);
-    locks
-        .iter()
-        .filter(|lock| lock_applies(&lock.path, guest))
-        .cloned()
-        .collect()
-}
-
-fn store_lock(state: &State, entry: LockEntry) {
-    let now = Instant::now();
-    let mut locks = state.locks.lock().unwrap_or_else(|e| e.into_inner());
-    locks.retain(|lock| lock.expires > now);
-    while locks.len() >= MAX_LOCKS {
-        locks.remove(0);
-    }
-    locks.push(entry);
-}
-
-fn activelock_xml(entry: &LockEntry) -> String {
-    let mut out = String::from("<D:activelock>");
-    out.push_str(if entry.shared {
-        "<D:lockscope><D:shared/></D:lockscope>"
-    } else {
-        "<D:lockscope><D:exclusive/></D:lockscope>"
-    });
-    out.push_str("<D:locktype><D:write/></D:locktype><D:depth>");
-    out.push_str(if entry.depth_infinity {
-        "Infinity"
-    } else {
-        "0"
-    });
-    out.push_str("</D:depth><D:timeout>");
-    out.push_str(&format!("Second-{}", entry.timeout));
-    out.push_str("</D:timeout><D:locktoken><D:href>");
-    out.push_str(&xml_escape(&entry.token));
-    out.push_str("</D:href></D:locktoken><D:lockroot><D:href>");
-    out.push_str(&xml_escape(&entry.href));
-    out.push_str("</D:href></D:lockroot>");
-    if let Some(owner) = &entry.owner {
-        out.push_str("<D:owner>");
-        out.push_str(&xml_escape(owner));
-        out.push_str("</D:owner>");
-    }
-    out.push_str("</D:activelock>");
-    out
-}
-
-fn lockdiscovery_inner(conn: &Conn, guest: &str) -> String {
-    let mut out = String::new();
-    for entry in locks_for(&conn.ctx.state, guest) {
-        out.push_str(&activelock_xml(&entry));
-    }
-    out
-}
-
-fn lock_prop_xml(entry: &LockEntry) -> String {
-    format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery>{}</D:lockdiscovery></D:prop>",
-        activelock_xml(entry)
-    )
-}
-
-fn parse_timeout(header: Option<&str>) -> u64 {
-    const DEFAULT: u64 = 3600;
-    let Some(header) = header else {
-        return DEFAULT;
-    };
-    for part in header.split(',') {
-        let part = part.trim();
-        if part.eq_ignore_ascii_case("infinite") {
-            return 86_400;
-        }
-        let bytes = part.as_bytes();
-        if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"second-") {
-            if let Ok(text) = std::str::from_utf8(&bytes[7..]) {
-                if let Ok(seconds) = text.trim().parse::<u64>() {
-                    return seconds.clamp(1, 86_400);
-                }
-            }
-        }
-    }
-    DEFAULT
-}
-
-fn token_from_if(header: Option<&str>) -> Option<String> {
-    let header = header?;
-    let start = header.find("opaquelocktoken:")?;
-    let tail = &header[start..];
-    let end = tail
-        .bytes()
-        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'.' | b'_')))
-        .unwrap_or(tail.len());
-    let token = &tail[..end];
-    if token.len() > "opaquelocktoken:".len() {
-        Some(token.to_owned())
-    } else {
-        None
-    }
-}
-
-fn collect_text(elem: &XmlElem) -> String {
-    let mut out = elem.text.clone();
-    for child in &elem.children {
-        out.push_str(&collect_text(child));
-    }
-    out
-}
-
-fn lock(conn: &mut Conn, path: &PathInfo) -> Response {
-    let body = match conn.read_body_limited(MAX_XML_BODY) {
-        Ok(body) => body,
-        Err(response) => return response,
-    };
-    let timeout = parse_timeout(conn.head.header("timeout"));
-    let depth_infinity = match conn.head.header("depth").map(str::trim) {
-        Some(value) if value == "0" => false,
-        Some(value) if value.eq_ignore_ascii_case("infinity") || value == "1" || value.is_empty() => {
-            true
-        }
-        None => true,
-        Some(_) => return error_response(400),
-    };
-    let refresh = body.iter().all(|b| b.is_ascii_whitespace());
-    if refresh {
-        if let Some(token) = token_from_if(conn.head.header("if")) {
-            let now = Instant::now();
-            let mut locks = conn
-                .ctx
-                .state
-                .locks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = locks
-                .iter_mut()
-                .find(|entry| entry.token == token && entry.expires > now)
-            {
-                entry.timeout = timeout;
-                entry.expires = now + Duration::from_secs(timeout);
-                let entry = entry.clone();
-                drop(locks);
-                let body = lock_prop_xml(&entry);
-                return Response {
-                    status: 200,
-                    headers: vec![
-                        (
-                            "Content-Type".to_owned(),
-                            "application/xml; charset=utf-8".to_owned(),
-                        ),
-                        ("Lock-Token".to_owned(), format!("<{}>", entry.token)),
-                    ],
-                    body: body.into_bytes(),
-                };
-            }
-        }
-        return error_response(400);
-    }
-    let root = match XmlParser::new(&body).parse_document() {
-        Ok(root) => root,
-        Err(()) => return error_response(400),
-    };
-    if root.local != "lockinfo" || !(root.ns.is_empty() || root.ns == DAV_NS) {
-        return error_response(400);
-    }
-    let mut shared = false;
-    let mut owner: Option<String> = None;
-    let mut saw_scope = false;
-    let mut saw_type = false;
-    for child in &root.children {
-        if child.local == "lockscope" {
-            saw_scope = true;
-            shared = child.children.iter().any(|item| item.local == "shared");
-            if !shared && !child.children.iter().any(|item| item.local == "exclusive") {
-                return error_response(400);
-            }
-        } else if child.local == "locktype" {
-            saw_type = true;
-            if !child.children.iter().any(|item| item.local == "write") {
-                return error_response(400);
-            }
-        } else if child.local == "owner" {
-            let text = collect_text(child);
-            let text = text.trim();
-            if !text.is_empty() {
-                owner = Some(text.to_owned());
-            }
-        }
-    }
-    if !saw_scope || !saw_type {
-        return error_response(400);
-    }
-    let mut nonce = [0u8; 16];
-    if getrandom::fill(&mut nonce).is_err() {
-        return error_response(500);
-    }
-    let token = format!("opaquelocktoken:{:032x}", u128::from_be_bytes(nonce));
-    let entry = LockEntry {
-        path: path.guest.clone(),
-        href: href(&conn.ctx.share, &path.guest, path.collection),
-        token: token.clone(),
-        shared,
-        depth_infinity,
-        timeout,
-        expires: Instant::now() + Duration::from_secs(timeout),
-        owner,
-    };
-    store_lock(&conn.ctx.state, entry.clone());
-    let body = lock_prop_xml(&entry);
-    Response {
-        status: 200,
-        headers: vec![
-            (
-                "Content-Type".to_owned(),
-                "application/xml; charset=utf-8".to_owned(),
-            ),
-            ("Lock-Token".to_owned(), format!("<{token}>")),
-        ],
-        body: body.into_bytes(),
-    }
-}
-
-fn unlock(conn: &mut Conn, _path: &PathInfo) -> Response {
-    if let Some(token) = conn.head.header("lock-token") {
-        let token = token.trim().trim_matches(['<', '>']).trim();
-        let mut locks = conn
-            .ctx
-            .state
-            .locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        locks.retain(|entry| entry.token != token);
-    }
-    Response {
-        status: 204,
-        headers: Vec::new(),
-        body: Vec::new(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Minimal XML tree parser for WebDAV request bodies
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct XmlElem {
-    local: String,
-    ns: String,
-    children: Vec<XmlElem>,
-    text: String,
-}
-
-struct XmlParser<'a> {
-    src: &'a [u8],
-    pos: usize,
-    scopes: Vec<Vec<(String, String)>>,
-    count: usize,
-}
-
-impl<'a> XmlParser<'a> {
-    fn new(src: &'a [u8]) -> Self {
-        let pos = if src.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
-        Self {
-            src,
-            pos,
-            scopes: Vec::new(),
-            count: 0,
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.src.get(self.pos).copied()
-    }
-
-    fn starts_with(&self, needle: &[u8]) -> bool {
-        self.src[self.pos..].starts_with(needle)
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            self.pos += 1;
-        }
-    }
-
-    fn find(&self, from: usize, needle: &[u8]) -> Option<usize> {
-        if from > self.src.len() || needle.is_empty() {
-            return None;
-        }
-        self.src[from..]
-            .windows(needle.len())
-            .position(|window| window == needle)
-            .map(|index| from + index)
-    }
-
-    fn skip_misc(&mut self) -> Result<(), ()> {
-        loop {
-            self.skip_ws();
-            if self.starts_with(b"<?") {
-                let end = self.find(self.pos + 2, b"?>").ok_or(())?;
-                self.pos = end + 2;
-            } else if self.starts_with(b"<!--") {
-                let end = self.find(self.pos + 4, b"-->").ok_or(())?;
-                self.pos = end + 3;
-            } else if self.starts_with(b"<!") {
-                let end = self.find(self.pos + 2, b">").ok_or(())?;
-                self.pos = end + 1;
-            } else {
-                return Ok(());
-            }
-        }
-    }
-
-    fn parse_document(&mut self) -> Result<XmlElem, ()> {
-        self.skip_misc()?;
-        if self.peek() != Some(b'<') {
-            return Err(());
-        }
-        let root = self.parse_element(0)?;
-        self.skip_misc()?;
-        if self.pos != self.src.len() {
-            return Err(());
-        }
-        Ok(root)
-    }
-
-    fn parse_name(&mut self) -> Result<&'a str, ()> {
-        let start = self.pos;
-        while let Some(b) = self.peek() {
-            if b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        if start == self.pos {
-            return Err(());
-        }
-        std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| ())
-    }
-
-    fn parse_attr_value(&mut self) -> Result<String, ()> {
-        let quote = match self.peek() {
-            Some(b @ (b'"' | b'\'')) => b,
-            _ => return Err(()),
-        };
-        self.pos += 1;
-        let start = self.pos;
-        let end = loop {
-            match self.peek() {
-                Some(b) if b == quote => break self.pos,
-                Some(_) => self.pos += 1,
-                None => return Err(()),
-            }
-        };
-        let value = {
-            let raw = std::str::from_utf8(&self.src[start..end]).map_err(|_| ())?;
-            decode_entities(raw)
-        };
-        self.pos += 1;
-        Ok(value)
-    }
-
-    fn resolve_ns(&self, prefix: Option<&str>, bindings: &[(String, String)]) -> Result<String, ()> {
-        let key = prefix.unwrap_or("");
-        if let Some((_, uri)) = bindings.iter().rev().find(|(name, _)| name == key) {
-            return Ok(uri.clone());
-        }
-        for scope in self.scopes.iter().rev() {
-            if let Some((_, uri)) = scope.iter().rev().find(|(name, _)| name == key) {
-                return Ok(uri.clone());
-            }
-        }
-        if prefix.is_none() {
-            return Ok(String::new());
-        }
-        if prefix == Some("xml") {
-            return Ok("http://www.w3.org/XML/1998/namespace".to_owned());
-        }
-        Err(())
-    }
-
-    fn parse_element(&mut self, depth: usize) -> Result<XmlElem, ()> {
-        if depth > 64 {
-            return Err(());
-        }
-        self.count += 1;
-        if self.count > 4096 {
-            return Err(());
-        }
-        if self.peek() != Some(b'<') {
-            return Err(());
-        }
-        self.pos += 1;
-        if matches!(self.peek(), Some(b'/' | b'!' | b'?')) {
-            return Err(());
-        }
-        let raw_name = self.parse_name()?;
-        let mut bindings: Vec<(String, String)> = Vec::new();
-        let mut self_closing = false;
-        let mut attr_count = 0;
-        loop {
-            self.skip_ws();
-            match self.peek() {
-                Some(b'>') => {
-                    self.pos += 1;
-                    break;
-                }
-                Some(b'/') => {
-                    self.pos += 1;
-                    if self.peek() != Some(b'>') {
-                        return Err(());
-                    }
-                    self.pos += 1;
-                    self_closing = true;
-                    break;
-                }
-                Some(_) => {
-                    attr_count += 1;
-                    if attr_count > 128 {
-                        return Err(());
-                    }
-                    let attr = self.parse_name()?;
-                    self.skip_ws();
-                    if self.peek() != Some(b'=') {
-                        return Err(());
-                    }
-                    self.pos += 1;
-                    self.skip_ws();
-                    let value = self.parse_attr_value()?;
-                    if attr == "xmlns" {
-                        bindings.push((String::new(), value));
-                    } else if let Some(prefix) = attr.strip_prefix("xmlns:") {
-                        bindings.push((prefix.to_owned(), value));
-                    }
-                }
-                None => return Err(()),
-            }
-        }
-        let (prefix, local) = match raw_name.split_once(':') {
-            Some((prefix, local)) => (Some(prefix), local),
-            None => (None, raw_name),
-        };
-        let ns = self.resolve_ns(prefix, &bindings)?;
-        self.scopes.push(bindings);
-        let mut elem = XmlElem {
-            local: local.to_owned(),
-            ns,
-            children: Vec::new(),
-            text: String::new(),
-        };
-        if self_closing {
-            self.scopes.pop();
-            return Ok(elem);
-        }
-        loop {
-            if self.pos >= self.src.len() {
-                self.scopes.pop();
-                return Err(());
-            }
-            if self.starts_with(b"</") {
-                self.pos += 2;
-                let close_name = match self.parse_name() {
-                    Ok(name) => name,
-                    Err(()) => {
-                        self.scopes.pop();
-                        return Err(());
-                    }
-                };
-                self.skip_ws();
-                if self.peek() != Some(b'>') {
-                    self.scopes.pop();
-                    return Err(());
-                }
-                self.pos += 1;
-                self.scopes.pop();
-                if close_name != raw_name {
-                    return Err(());
-                }
-                break;
-            } else if self.starts_with(b"<!--") {
-                let end = self.find(self.pos + 4, b"-->").ok_or(())?;
-                self.pos = end + 3;
-            } else if self.starts_with(b"<![CDATA[") {
-                let start = self.pos + 9;
-                let end = match self.find(start, b"]]>") {
-                    Some(end) => end,
-                    None => {
-                        self.scopes.pop();
-                        return Err(());
-                    }
-                };
-                let text = match std::str::from_utf8(&self.src[start..end]) {
-                    Ok(text) => text,
-                    Err(_) => {
-                        self.scopes.pop();
-                        return Err(());
-                    }
-                };
-                elem.text.push_str(text);
-                self.pos = end + 3;
-            } else if self.starts_with(b"<?") {
-                let end = match self.find(self.pos + 2, b"?>") {
-                    Some(end) => end,
-                    None => {
-                        self.scopes.pop();
-                        return Err(());
-                    }
-                };
-                self.pos = end + 2;
-            } else if self.peek() == Some(b'<') {
-                match self.parse_element(depth + 1) {
-                    Ok(child) => elem.children.push(child),
-                    Err(()) => {
-                        self.scopes.pop();
-                        return Err(());
-                    }
-                }
-            } else {
-                let start = self.pos;
-                while self.pos < self.src.len() && self.src[self.pos] != b'<' {
-                    self.pos += 1;
-                }
-                let text = match std::str::from_utf8(&self.src[start..self.pos]) {
-                    Ok(text) => decode_entities(text),
-                    Err(_) => {
-                        self.scopes.pop();
-                        return Err(());
-                    }
-                };
-                elem.text.push_str(&text);
-            }
-        }
-        Ok(elem)
-    }
-}
-
-fn decode_entities(text: &str) -> String {
-    if !text.contains('&') {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(index) = rest.find('&') {
-        out.push_str(&rest[..index]);
-        let after = &rest[index + 1..];
-        if let Some(end) = after.find(';') {
-            let entity = &after[..end];
-            let replacement = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                _ => entity
-                    .strip_prefix("#x")
-                    .or_else(|| entity.strip_prefix("#X"))
-                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                    .or_else(|| {
-                        entity
-                            .strip_prefix('#')
-                            .and_then(|dec| dec.parse::<u32>().ok())
-                    })
-                    .and_then(char::from_u32),
-            };
-            if let Some(ch) = replacement {
-                out.push(ch);
-                rest = &after[end + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+    use std::time::Instant;
 
     struct Res {
         status: u16,
@@ -2908,13 +2073,13 @@ mod tests {
         let ts = TestServer::start();
         let res = ts.call("OPTIONS", "/", "", b"");
         assert_eq!(res.status, 200);
-        assert_eq!(res.header("dav"), Some("1, 2"));
+        assert_eq!(res.header("dav"), Some("1"));
         assert_eq!(res.header("ms-author-via"), Some("DAV"));
         assert_eq!(res.header("allow"), Some(ALLOW_METHODS));
         assert_eq!(res.header("cache-control"), Some("no-store"));
         let res = ts.call("OPTIONS", &ts.root(""), "", b"");
         assert_eq!(res.status, 200);
-        assert_eq!(res.header("dav"), Some("1, 2"));
+        assert_eq!(res.header("dav"), Some("1"));
         let res = ts.call("OPTIONS", &ts.root("data"), "", b"");
         assert_eq!(res.status, 200);
         let res = ts.call("REPORT", &ts.root("data"), "", b"");
@@ -2980,8 +2145,6 @@ mod tests {
             text.contains(&format!("<D:getetag>{expected_etag}</D:getetag>")),
             "{text}"
         );
-        assert!(text.contains("<D:supportedlock><D:lockentry>"), "{text}");
-        assert!(text.contains("<D:lockdiscovery"), "{text}");
 
         let res = ts.call("PROPFIND", &ts.root("data/"), "Depth: 0\r\n", b"");
         assert_eq!(res.status, 207);
@@ -3004,42 +2167,21 @@ mod tests {
     }
 
     #[test]
-    fn propfind_supports_prop_selection_propname_and_microsoft_props() {
+    fn propfind_ignores_body_and_returns_full_properties() {
         let ts = TestServer::start();
         ts.mock.file("/file.txt", b"abc");
-        let body = br#"<?xml version="1.0" encoding="utf-8"?>
-<D:propfind xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:">
-  <D:prop>
-    <D:getetag/>
-    <D:getcontentlength/>
-    <Z:Win32FileAttributes/>
-    <D:unknown-prop/>
-  </D:prop>
-</D:propfind>"#;
-        let res = ts.call(
-            "PROPFIND",
-            &ts.root("file.txt"),
-            "Depth: 0\r\nContent-Type: application/xml\r\n",
-            body,
-        );
-        assert_eq!(res.status, 207);
-        let text = res.text();
-        assert!(
-            text.contains("<D:propstat><D:prop><D:getetag>&quot;3-0&quot;</D:getetag><D:getcontentlength>3</D:getcontentlength><Z:Win32FileAttributes>00000020</Z:Win32FileAttributes></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"),
-            "{text}"
-        );
-        assert!(
-            text.contains("<D:propstat><D:prop><D:unknown-prop/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>"),
-            "{text}"
-        );
-
-        let body = br#"<propfind xmlns="DAV:"><propname/></propfind>"#;
+        let body = br#"<D:propfind xmlns:D=\"DAV://"><D:prop><D:getetag/></D:prop></D:propfind>"#;
         let res = ts.call("PROPFIND", &ts.root("file.txt"), "Depth: 0\r\n", body);
         assert_eq!(res.status, 207);
         let text = res.text();
-        assert!(text.contains("<D:displayname/>"), "{text}");
-        assert!(text.contains("<D:resourcetype/>"), "{text}");
-        assert!(text.contains("<D:supportedlock/>"), "{text}");
+        assert!(
+            text.contains("<D:getetag>&quot;3-0&quot;</D:getetag>"),
+            "{text}"
+        );
+        assert!(text.contains("<D:displayname>file.txt</D:displayname>"), "{text}");
+
+        let res = ts.call("PROPFIND", &ts.root("file.txt"), "Depth: 0\r\n", b"<broken");
+        assert_eq!(res.status, 207);
 
         let res = ts.call(
             "PROPFIND",
@@ -3049,9 +2191,6 @@ mod tests {
         );
         assert_eq!(res.status, 207);
         assert!(res.text().contains("<Z:Win32FileAttributes>00000020</Z:Win32FileAttributes>"));
-
-        let res = ts.call("PROPFIND", &ts.root("file.txt"), "Depth: 0\r\n", b"<broken");
-        assert_eq!(res.status, 400);
     }
 
     #[test]
@@ -3150,7 +2289,7 @@ mod tests {
     }
 
     #[test]
-    fn get_head_and_range() {
+    fn get_and_head() {
         let ts = TestServer::start();
         let port = ts.port();
         ts.mock.dir("/data");
@@ -3171,28 +2310,6 @@ mod tests {
 
         assert_eq!(ts.call("GET", &ts.root("data/"), "", b"").status, 405);
         assert_eq!(ts.call("GET", &ts.root("data/missing.txt"), "", b"").status, 404);
-
-        let res = ts.call("GET", &path, "Range: bytes=0-4\r\n", b"");
-        assert_eq!(res.status, 206);
-        assert_eq!(res.body, b"hello");
-        assert_eq!(res.header("content-range"), Some("bytes 0-4/11"));
-        assert_eq!(res.header("content-length"), Some("5"));
-
-        let res = ts.call("GET", &path, "Range: bytes=6-\r\n", b"");
-        assert_eq!(res.status, 206);
-        assert_eq!(res.body, b"world");
-
-        let res = ts.call("GET", &path, "Range: bytes=-5\r\n", b"");
-        assert_eq!(res.status, 206);
-        assert_eq!(res.body, b"world");
-
-        let res = ts.call("GET", &path, "Range: bytes=50-\r\n", b"");
-        assert_eq!(res.status, 416);
-        assert_eq!(res.header("content-range"), Some("bytes */11"));
-
-        let res = ts.call("GET", &path, "Range: bytes=0-1,3-4\r\n", b"");
-        assert_eq!(res.status, 200);
-        assert_eq!(res.body, b"hello world");
 
         let raw = format!(
             "GET http://127.0.0.1:{port}{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
@@ -3343,16 +2460,12 @@ mod tests {
     }
 
     #[test]
-    fn proppatch_accepts_win32_and_rejects_protected_props() {
+    fn proppatch_acknowledges_attributes() {
         let ts = TestServer::start();
         ts.mock.file("/prop.txt", b"x");
-        let body = br#"<?xml version="1.0" encoding="utf-8"?>
-<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:">
-  <D:set><D:prop>
-    <Z:Win32CreationTime>Sun, 06 Nov 1994 08:49:37 GMT</Z:Win32CreationTime>
-    <Z:Win32FileAttributes>00000020</Z:Win32FileAttributes>
-    <D:getlastmodified>Sun, 06 Nov 1994 08:49:37 GMT</D:getlastmodified>
-  </D:prop></D:set>
+        let body = br#"<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<D:propertyupdate xmlns:D=\"DAV://" xmlns:Z=\"urn:schemas-microsoft-com://">
+  <D:set><D:prop><Z:Win32CreationTime>Sun, 06 Nov 1994 08:49:37 GMT</Z:Win32CreationTime></D:prop></D:set>
 </D:propertyupdate>"#;
         let res = ts.call(
             "PROPPATCH",
@@ -3363,84 +2476,12 @@ mod tests {
         assert_eq!(res.status, 207);
         let text = res.text();
         assert!(
-            text.contains("<D:propstat><D:prop><Z:Win32CreationTime/><Z:Win32FileAttributes/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"),
-            "{text}"
-        );
-        assert!(
-            text.contains("<D:propstat><D:prop><D:getlastmodified/></D:prop><D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat>"),
+            text.contains("<D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"),
             "{text}"
         );
         assert!(!text.contains("500"), "{text}");
         let res = ts.call("PROPPATCH", &ts.root("missing.txt"), "", body);
         assert_eq!(res.status, 404);
-    }
-
-    #[test]
-    fn lock_and_unlock() {
-        let ts = TestServer::start();
-        let share = ts.share().to_owned();
-        let path = ts.root("lockme.txt");
-        let body = br#"<?xml version="1.0" encoding="utf-8"?>
-<D:lockinfo xmlns:D="DAV:">
-  <D:lockscope><D:exclusive/></D:lockscope>
-  <D:locktype><D:write/></D:locktype>
-  <D:owner><D:href>http://example.org/~ejw/contact.html</D:href></D:owner>
-</D:lockinfo>"#;
-        let res = ts.call(
-            "LOCK",
-            &path,
-            "Content-Type: application/xml\r\nTimeout: Second-600\r\nDepth: 0\r\n",
-            body,
-        );
-        assert_eq!(res.status, 200);
-        let token = res
-            .header("lock-token")
-            .expect("Lock-Token")
-            .trim_matches(['<', '>'])
-            .to_owned();
-        assert!(token.starts_with("opaquelocktoken:"), "{token}");
-        assert_eq!(token.len(), "opaquelocktoken:".len() + 32);
-        let text = res.text();
-        assert!(text.contains("<D:activelock>"), "{text}");
-        assert!(
-            text.contains(&format!("<D:locktoken><D:href>{token}</D:href></D:locktoken>")),
-            "{text}"
-        );
-        assert!(text.contains("<D:timeout>Second-600</D:timeout>"), "{text}");
-        assert!(
-            text.contains(&format!(
-                "<D:lockroot><D:href>/{share}/lockme.txt</D:href></D:lockroot>"
-            )),
-            "{text}"
-        );
-        assert!(!ts.mock.exists("/lockme.txt"));
-
-        ts.mock.file("/locked-exists.txt", b"x");
-        let body = br#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
-        let res = ts.call(
-            "LOCK",
-            &ts.root("locked-exists.txt"),
-            "Content-Type: application/xml\r\n",
-            body,
-        );
-        assert_eq!(res.status, 200);
-        let body = br#"<D:propfind xmlns:D="DAV:"><D:prop><D:lockdiscovery/></D:prop></D:propfind>"#;
-        let res = ts.call("PROPFIND", &ts.root("locked-exists.txt"), "Depth: 0\r\n", body);
-        assert_eq!(res.status, 207);
-        assert!(res.text().contains("<D:activelock>"), "{}", res.text());
-
-        let res = ts.call("UNLOCK", &path, &format!("Lock-Token: <{token}>\r\n"), b"");
-        assert_eq!(res.status, 204);
-        let locks: Vec<String> = ts
-            .server()
-            .state
-            .locks
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|lock| lock.token.clone())
-            .collect();
-        assert!(!locks.contains(&token));
     }
 
     #[test]
