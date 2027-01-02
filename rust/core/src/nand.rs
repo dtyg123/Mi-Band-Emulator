@@ -176,8 +176,8 @@ fn read_block(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
 /// sorts by the lowercase path components; Rust's sort_by is stable, preserving
 /// that raw order when names differ only by case.
 fn python_rglob_star(root: &Path) -> Result<Vec<Candidate>, String> {
-    let mut directories = Vec::<PathBuf>::new();
     let mut stack = vec![root.to_path_buf()];
+    let mut candidates = Vec::<Candidate>::new();
 
     while let Some(directory) = stack.pop() {
         let mut child_directories = Vec::<std::ffi::OsString>::new();
@@ -190,23 +190,7 @@ fn python_rglob_star(root: &Path) -> Result<Vec<Candidate>, String> {
                 if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
                     child_directories.push(entry.file_name());
                 }
-            }
-        }
-
-        directories.push(directory.clone());
-        for name in child_directories.into_iter().rev() {
-            stack.push(directory.join(name));
-        }
-    }
-
-    let mut candidates = Vec::<Candidate>::new();
-    for directory in directories {
-        if let Ok(read_dir) = fs::read_dir(&directory) {
-            for entry in read_dir {
-                let path = match entry {
-                    Ok(entry) => entry.path(),
-                    Err(_) => continue,
-                };
+                let path = entry.path();
                 let relative = path.strip_prefix(root).map_err(|e| {
                     format!(
                         "cannot make {} relative to {}: {e}",
@@ -220,6 +204,10 @@ fn python_rglob_star(root: &Path) -> Result<Vec<Candidate>, String> {
                     .collect();
                 candidates.push(Candidate { path, sort_key });
             }
+        }
+
+        for name in child_directories.into_iter().rev() {
+            stack.push(directory.join(name));
         }
     }
 

@@ -31,7 +31,7 @@ use n67_core::firmware::{Board, Firmware, Support};
 use n67_core::engine::{InstallStatus, PowerAction, PowerState};
 
 mod workspace;
-pub(crate) use workspace::run_gui;
+pub(crate) use workspace::{run_gui, run_setup};
 
 pub const SCREEN_W: usize = 336;
 pub const SCREEN_H: usize = 480;
@@ -98,6 +98,7 @@ pub enum BatterySetting {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuiEvent {
     ReturnToLauncher,
+    SaveNow,
     SaveAndClose,
     DiscardAndClose,
     Install(Arc<n67_core::package::Package>),
@@ -140,6 +141,9 @@ pub struct GuiHub {
     feedback: Arc<Mutex<CompanionFeedback>>,
     install: Arc<Mutex<InstallStatus>>,
     file_error: Arc<Mutex<Option<String>>>,
+    file_error_unread: Arc<AtomicBool>,
+    file_opening: Arc<AtomicBool>,
+    save_pending: Arc<AtomicBool>,
     saves: Arc<Mutex<SaveFeedback>>,
     /// Bumped whenever `saves.last` changes so the sidebar can skip the lock.
     save_seq: Arc<AtomicU64>,
@@ -171,6 +175,9 @@ impl GuiHub {
                 feedback: Arc::default(),
                 install: Arc::default(),
                 file_error: Arc::default(),
+                file_error_unread: Arc::new(AtomicBool::new(false)),
+                file_opening: Arc::new(AtomicBool::new(false)),
+                save_pending: Arc::new(AtomicBool::new(false)),
                 saves: Arc::default(),
                 save_seq: Arc::default(),
                 repaint_ctx: Arc::new(OnceLock::new()),
@@ -218,6 +225,8 @@ impl GuiHub {
 
     /// Requests that this device close at the next update pass.
     pub fn request_close(&self) {
+        self.file_opening.store(false, Ordering::Release);
+        self.save_pending.store(false, Ordering::Release);
         self.close_requested.store(true, Ordering::Release);
         self.request_repaint();
     }
@@ -228,12 +237,17 @@ impl GuiHub {
         *self.feedback.lock().unwrap() = CompanionFeedback::default();
         *self.install.lock().unwrap() = InstallStatus::Idle;
         self.file_error.lock().unwrap().take();
+        self.file_error_unread.store(false, Ordering::Relaxed);
+        self.file_opening.store(false, Ordering::Release);
+        self.save_pending.store(false, Ordering::Release);
         *self.saves.lock().unwrap() = SaveFeedback::default();
         self.save_seq.fetch_add(1, Ordering::Release);
         self.returned.store(false, Ordering::Release);
     }
 
     pub fn return_to_launcher(&self) {
+        self.file_opening.store(false, Ordering::Release);
+        self.save_pending.store(false, Ordering::Release);
         self.returned.store(true, Ordering::Release);
         self.request_repaint();
     }
@@ -243,9 +257,30 @@ impl GuiHub {
             Ok(message) => println!("[save] {message}"),
             Err(reason) => eprintln!("[save] 保存失败：{reason}"),
         }
+        self.save_pending.store(false, Ordering::Release);
         self.saves.lock().unwrap().last = Some(result);
         self.save_seq.fetch_add(1, Ordering::Release);
         self.request_repaint();
+    }
+
+    pub fn set_save_pending(&self, pending: bool) {
+        if self.save_pending.swap(pending, Ordering::AcqRel) != pending {
+            self.request_repaint();
+        }
+    }
+
+    pub fn save_pending(&self) -> bool {
+        self.save_pending.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_save_status(&self) -> Option<Result<String, String>> {
+        self.saves.lock().unwrap().last.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_file_error(&self) -> Option<String> {
+        self.file_error.lock().unwrap().clone()
     }
 
     pub fn close_failed(&self, reason: String) {
@@ -264,6 +299,7 @@ impl GuiHub {
             frame.shared = None;
             frame.seq += 1;
             frame.cleared_at = frame.seq;
+            self.file_opening.store(false, Ordering::Release);
             self.feedback.lock().unwrap().finding = false;
             let mut install = self.install.lock().unwrap();
             if matches!(*install, InstallStatus::Working { .. }) {
@@ -282,7 +318,9 @@ impl GuiHub {
         }
         feedback.battery = battery;
         drop(feedback);
-        self.request_repaint();
+        if self.is_visible() {
+            self.request_repaint();
+        }
     }
 
     pub(super) fn battery_state(&self) -> Option<(u8, bool)> {
@@ -291,12 +329,25 @@ impl GuiHub {
 
     pub fn file_error(&self, error: String) {
         *self.file_error.lock().unwrap() = Some(error);
+        self.file_error_unread.store(true, Ordering::Release);
         self.request_repaint();
+    }
+
+    pub fn set_file_opening(&self, opening: bool) {
+        if self.file_opening.swap(opening, Ordering::AcqRel) != opening {
+            self.request_repaint();
+        }
+    }
+
+    pub fn file_opening(&self) -> bool {
+        self.file_opening.load(Ordering::Acquire)
     }
 
     pub fn set_install_status(&self, status: InstallStatus) {
         *self.install.lock().unwrap() = status;
-        self.request_repaint();
+        if self.is_visible() {
+            self.request_repaint();
+        }
     }
 
     pub(super) fn install_status(&self) -> InstallStatus {
@@ -330,7 +381,9 @@ impl GuiHub {
         feedback.pending -= applied;
         feedback.finding = finding;
         drop(feedback);
-        self.request_repaint();
+        if self.is_visible() {
+            self.request_repaint();
+        }
     }
 
     pub(crate) fn should_close(&self) -> bool {
@@ -374,7 +427,7 @@ fn tools(support: Support) -> &'static [(Tool, &'static str, Key)] {
     const ALL: &[(Tool, &str, Key)] = &[
         (Tool::Connection, "模拟连接", Key::F6), (Tool::Power, "电源", Key::F7),
         (Tool::Activity, "运动数据", Key::F8), (Tool::Time, "时间", Key::F9),
-        (Tool::Install, "应用与表盘", Key::F10), (Tool::Files, "文件管理", Key::F12),
+        (Tool::Install, "应用与表盘", Key::F10), (Tool::Files, "文件管理 ↗", Key::F12),
     ];
     match support {
         Support::Full => ALL,
@@ -412,6 +465,10 @@ struct SimulatorApp {
     power: PowerState,
     cleared_at: u64,
     active_tool: Option<Tool>,
+    sidebar_collapsed: bool,
+    show_save_error: bool,
+    auto_expand_save_error: bool,
+    expand_button_rect: Option<Rect>,
     companion: crate::companion::Companion,
     device: crate::companion::DeviceSettings,
     installer: crate::installer::Installer,
@@ -463,6 +520,10 @@ impl SimulatorApp {
             power: PowerState::Running,
             cleared_at: 0,
             active_tool: Some(tools(firmware.support())[0].0),
+            sidebar_collapsed: false,
+            show_save_error: false,
+            auto_expand_save_error: false,
+            expand_button_rect: None,
             firmware,
             firmware_text,
             companion: Default::default(),
@@ -501,18 +562,26 @@ impl SimulatorApp {
                 self.save_notice.message = message;
                 self.save_notice.color = Color32::LIGHT_GREEN;
                 self.save_notice.reason = None;
+                self.show_save_error = false;
+                self.auto_expand_save_error = false;
             }
             Some(Err(reason)) => {
                 self.save_notice.message.clear();
                 self.save_notice.message.push_str("保存失败 · 查看原因");
                 self.save_notice.color = Color32::LIGHT_RED;
                 self.save_notice.reason = Some(reason);
+                if std::mem::take(&mut self.auto_expand_save_error) {
+                    self.show_save_error = true;
+                    self.sidebar_collapsed = false;
+                }
             }
             None => {
                 self.save_notice.message.clear();
                 self.save_notice.message.push_str("自动保存");
                 self.save_notice.color = Color32::LIGHT_BLUE;
                 self.save_notice.reason = None;
+                self.show_save_error = false;
+                self.auto_expand_save_error = false;
             }
         }
     }
@@ -565,23 +634,40 @@ impl SimulatorApp {
                 ui.colored_label(Color32::LIGHT_RED, error);
                 ui.label("上次成功保存的数据仍会保留。");
                 ui.add_space(16.);
+                if action(ui, "重试保存") {
+                    self.hub.saves.lock().unwrap().close_error = None;
+                    if self.hub.events.send(GuiEvent::SaveAndClose).is_err() {
+                        self.hub.request_close();
+                    }
+                }
                 if action(ui, "返回模拟器") {
                     self.hub.saves.lock().unwrap().close_error = None;
                     self.closing = false;
                 }
-                if ui.button("不保存并退出").clicked() {
-                    let _ = self.hub.events.send(GuiEvent::DiscardAndClose);
+                if ui.button("不保存并退出").clicked()
+                    && self.hub.events.send(GuiEvent::DiscardAndClose).is_err()
+                {
+                    self.hub.request_close();
                 }
             });
         } else {
             ui.centered_and_justified(|ui| ui.label("正在保存手环数据…"));
+            ui.ctx().request_repaint_after(REPAINT_AFTER);
         }
-        ui.ctx().request_repaint_after(REPAINT_AFTER);
         true
+    }
+
+    pub(super) fn release_media(&mut self) {
+        self.texture = None;
+        self.scroll = None;
+        self.previous = Arc::default();
+        self.boot_fade = None;
+        self.installer.clear_preview();
     }
 
     fn reset_display(&mut self) {
         self.hub.file_error.lock().unwrap().take();
+        self.hub.file_error_unread.store(false, Ordering::Relaxed);
         self.texture = None;
         self.scroll = None;
         self.previous = Arc::default();
@@ -607,15 +693,37 @@ impl SimulatorApp {
             .is_ok()
     }
 
+    fn request_return_to_launcher(&mut self) {
+        if self.save_name.is_some() {
+            self.auto_expand_save_error = true;
+            self.hub.set_save_pending(true);
+        }
+        if self.hub.events.send(GuiEvent::ReturnToLauncher).is_err() {
+            self.hub.set_save_pending(false);
+            if self.save_name.is_some() {
+                self.hub.set_save_status(Err("手环引擎已断开".into()));
+            }
+        }
+    }
+
     fn toggle_tool(&mut self, tool: Tool) {
         self.hub.file_error.lock().unwrap().take();
+        self.hub.file_error_unread.store(false, Ordering::Relaxed);
         if tool == Tool::Files {
+            self.hub.set_file_opening(true);
             if self.hub.events.send(GuiEvent::OpenFiles).is_err() {
+                self.hub.set_file_opening(false);
                 self.hub.file_error("手环引擎已断开".into());
             }
             return;
         }
-        self.active_tool = (self.active_tool != Some(tool)).then_some(tool);
+        if self.sidebar_collapsed {
+            self.sidebar_collapsed = false;
+            self.expand_button_rect = None;
+            self.active_tool = Some(tool);
+        } else {
+            self.active_tool = (self.active_tool != Some(tool)).then_some(tool);
+        }
     }
 
     fn send_move(&mut self, point: (i32, i32)) {
@@ -625,106 +733,278 @@ impl SimulatorApp {
         }
     }
 
+    #[cfg(test)]
     fn layout_window(&mut self, ui: &mut Ui) {
+        self.layout_window_with_screen(ui, None);
+    }
+
+    fn layout_window_with_screen(&mut self, ui: &mut Ui, screen_uv: Option<Rect>) {
         use egui::{Align, Layout, UiBuilder};
         self.refresh_save_notice();
+        if self.hub.file_error_unread.swap(false, Ordering::AcqRel) {
+            self.sidebar_collapsed = false;
+        }
         let bounds = ui.max_rect();
+        let collapsed = self.sidebar_collapsed && self.power == PowerState::Running;
         let split = bounds.right() - TOOLBAR_W.min(bounds.width() * 0.6);
-        let band = Rect::from_min_max(bounds.min, Pos2::new(split, bounds.bottom()));
-        let sidebar = Rect::from_min_max(Pos2::new(split, bounds.top()), bounds.max);
+        let band = if collapsed {
+            bounds
+        } else {
+            Rect::from_min_max(bounds.min, Pos2::new(split, bounds.bottom()))
+        };
         self.current_screen_rect = display_rect(band);
         ui.painter().rect_filled(band, 0., Color32::BLACK);
-        ui.painter()
-            .rect_filled(sidebar, 0., Color32::from_rgb(24, 26, 30));
         ui.allocate_rect(band, Sense::hover());
-        ui.scope_builder(
-            UiBuilder::new()
-                .id_salt("simulator-tools")
-                .max_rect(sidebar.shrink(14.)),
-            |ui| {
-                ui.set_clip_rect(sidebar);
-                let visuals = ui.visuals_mut();
-                visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(230);
-                visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(48, 54, 64);
-                visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(60, 70, 83);
-                visuals.selection.bg_fill = Color32::from_rgb(25, 87, 126);
-                visuals.selection.stroke.color = Color32::from_rgb(125, 207, 255);
-                ui.spacing_mut().item_spacing = egui::vec2(8., 10.);
-                ui.spacing_mut().button_padding = egui::vec2(8., 5.);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(if self.save_name.is_some() { "模拟器工具" } else { "临时启动 · 不保存" }).size(17.));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(self.firmware.profile.code).color(Color32::from_gray(155)))
-                            .on_hover_text(self.firmware_text.as_str());
-                    });
-                });
-                if let Some(name) = &self.save_name {
-                    let notice = &self.save_notice;
-                    ui.horizontal(|ui| {
-                        let label = ui.label(
-                            RichText::new(notice.message.as_str())
-                                .size(12.)
-                                .color(notice.color),
-                        );
-                        if let Some(reason) = &notice.reason {
-                            label.on_hover_text(reason.as_str());
-                        }
-                        ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
-                    });
+        if let Some(uv) = screen_uv {
+            if let Some(texture) = &self.texture {
+                ui.painter()
+                    .image(texture.id(), self.current_screen_rect, uv, Color32::WHITE);
+            }
+            if self.current_screen_rect.width() > 0.0 && self.current_screen_rect.height() > 0.0 {
+                ui.painter().rect_stroke(
+                    self.current_screen_rect.expand(1.0).intersect(band),
+                    6.0,
+                    egui::Stroke::new(1.0, Color32::from_rgb(56, 66, 80)),
+                    egui::StrokeKind::Inside,
+                );
+                if self.power == PowerState::Off {
+                    ui.painter().text(
+                        self.current_screen_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "已关机 · 按 F7 重新开机",
+                        egui::FontId::proportional(14.0),
+                        Color32::from_gray(140),
+                    );
                 }
-                if self.power != PowerState::Running {
-                    if self.power == PowerState::Off {
-                        section(ui, "手环已关机", |ui| {
-                            if action(ui, "开机  F7") {
-                                let _ = self.hub.events.send(GuiEvent::Power(PowerAction::On));
+            }
+        }
+        if collapsed {
+            let inset = if bounds.width() > 20. && bounds.height() > 20. {
+                bounds.shrink(10.)
+            } else {
+                bounds
+            };
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("expand-sidebar")
+                    .max_rect(inset)
+                    .layout(Layout::right_to_left(Align::Min)),
+                |ui| {
+                    let button = Button::new(
+                        RichText::new("« 工具")
+                            .size(12.5)
+                            .color(Color32::from_gray(225)),
+                    )
+                    .fill(Color32::from_rgba_unmultiplied(36, 42, 52, 220))
+                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(66, 76, 92)))
+                    .corner_radius(7);
+                    let response = ui.add(button).on_hover_text("展开工具栏");
+                    self.expand_button_rect = Some(response.rect);
+                    if response.clicked() {
+                        self.sidebar_collapsed = false;
+                        self.expand_button_rect = None;
+                    }
+                },
+            );
+        } else {
+            self.expand_button_rect = None;
+            let sidebar = Rect::from_min_max(Pos2::new(split, bounds.top()), bounds.max);
+            ui.painter()
+                .rect_filled(sidebar, 0., Color32::from_rgb(24, 26, 30));
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("simulator-tools")
+                    .max_rect(sidebar.shrink(14.)),
+                |ui| {
+                    ui.set_clip_rect(sidebar);
+                    let visuals = ui.visuals_mut();
+                    visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(230);
+                    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(48, 54, 64);
+                    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(60, 70, 83);
+                    visuals.selection.bg_fill = Color32::from_rgb(25, 87, 126);
+                    visuals.selection.stroke.color = Color32::from_rgb(125, 207, 255);
+                    ui.spacing_mut().item_spacing = egui::vec2(8., 10.);
+                    ui.spacing_mut().button_padding = egui::vec2(8., 5.);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if self.save_name.is_some() {
+                                "模拟器工具"
+                            } else {
+                                "临时启动 · 不保存"
+                            })
+                            .size(16.),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if self.power == PowerState::Running
+                                && ui
+                                    .add(
+                                        Button::new(RichText::new("收起 »").size(12.))
+                                            .small()
+                                            .corner_radius(6),
+                                    )
+                                    .on_hover_text("收起工具栏")
+                                    .clicked()
+                            {
+                                self.sidebar_collapsed = true;
                             }
-                            if self.picker.is_some() {
-                                if action(ui, "返回启动器") {
-                                    let _ = self.hub.events.send(GuiEvent::ReturnToLauncher);
+                            ui.label(
+                                RichText::new(self.firmware.profile.code)
+                                    .size(12.)
+                                    .color(Color32::from_gray(155)),
+                            )
+                            .on_hover_text(self.firmware_text.as_str());
+                        });
+                    });
+                    if let Some(name) = self.save_name.as_deref() {
+                        let saving = self.hub.save_pending();
+                        let mut toggle_error = false;
+                        let mut save_now = false;
+                        ui.horizontal(|ui| {
+                            let notice = &self.save_notice;
+                            if saving {
+                                ui.label(
+                                    RichText::new("正在保存…")
+                                        .size(12.)
+                                        .color(Color32::from_rgb(117, 212, 255)),
+                                );
+                                ui.ctx().request_repaint_after(Duration::from_millis(250));
+                            } else if let Some(reason) = notice.reason.as_deref() {
+                                let button = Button::new(
+                                    RichText::new(notice.message.as_str())
+                                        .size(12.)
+                                        .color(notice.color),
+                                )
+                                .frame(false)
+                                .small();
+                                if ui.add(button).on_hover_text(reason).clicked() {
+                                    toggle_error = true;
                                 }
-                                ui.weak(if self.save_name.is_some() {
-                                    "返回后可切换存档。"
-                                } else {
-                                    "返回后将清空本次临时数据。"
-                                });
+                            } else {
+                                ui.label(
+                                    RichText::new(notice.message.as_str())
+                                        .size(12.)
+                                        .color(notice.color),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let save_btn = Button::new(
+                                    RichText::new(if saving { "保存中…" } else { "保存" }).size(12.),
+                                )
+                                .small()
+                                .corner_radius(5);
+                                if ui
+                                    .add_enabled(!saving, save_btn)
+                                    .on_hover_text(if saving {
+                                        "正在保存当前进度"
+                                    } else {
+                                        "立即保存当前进度"
+                                    })
+                                    .clicked()
+                                {
+                                    save_now = true;
+                                }
+                                ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
+                            });
+                        });
+                        if toggle_error {
+                            self.show_save_error = !self.show_save_error;
+                        }
+                        if save_now && !saving {
+                            self.hub.set_save_pending(true);
+                            if self.hub.events.send(GuiEvent::SaveNow).is_err() {
+                                self.hub.set_save_status(Err("手环引擎已断开".into()));
+                            }
+                        }
+                        if self.show_save_error {
+                            if let Some(reason) = self.save_notice.reason.as_deref() {
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(56, 28, 32))
+                                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(138, 62, 68)))
+                                    .corner_radius(6)
+                                    .inner_margin(8)
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(reason)
+                                                    .size(12.)
+                                                    .color(Color32::LIGHT_RED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            }
+                        }
+                    }
+                    if self.power != PowerState::Running {
+                        if self.power == PowerState::Off {
+                            section(ui, "手环已关机", |ui| {
+                                if action(ui, "开机  F7") {
+                                    let _ = self.hub.events.send(GuiEvent::Power(PowerAction::On));
+                                }
+                                if self.picker.is_some() {
+                                    let saving = self.save_name.is_some() && self.hub.save_pending();
+                                    if ui
+                                        .add_enabled_ui(!saving, |ui| action(ui, "返回启动器"))
+                                        .inner
+                                    {
+                                        self.request_return_to_launcher();
+                                    }
+                                    ui.weak(if self.save_name.is_some() {
+                                        "返回后可切换存档。"
+                                    } else {
+                                        "返回后将清空本次临时数据。"
+                                    });
+                                }
+                            });
+                        } else {
+                            ui.label(if self.power == PowerState::Restarting { "正在开机…" } else { "正在关闭手环系统…" });
+                        }
+                        return;
+                    }
+                    for row in tools(self.firmware.support()).chunks(2) {
+                        ui.horizontal(|ui| {
+                            let gap = ui.spacing().item_spacing.x;
+                            let width = (ui.available_width() + gap) / row.len() as f32 - gap;
+                            for &(id, label, key) in row {
+                                let button = Button::new(RichText::new(label).size(14.))
+                                    .shortcut_text(key.name())
+                                    .selected(self.active_tool == Some(id))
+                                    .corner_radius(7);
+                                let mut response = ui.add_sized([width, 36.], button);
+                                if id == Tool::Files {
+                                    response = response.on_hover_text("在系统文件管理器中打开手环目录 (F12)");
+                                }
+                                if response.clicked() {
+                                    self.toggle_tool(id);
+                                }
                             }
                         });
-                    } else {
-                        ui.label(if self.power == PowerState::Restarting { "正在开机…" } else { "正在关闭手环系统…" });
                     }
-                    return;
-                }
-                for row in tools(self.firmware.support()).chunks(2) {
-                    ui.horizontal(|ui| {
-                        let gap = ui.spacing().item_spacing.x;
-                        let width = (ui.available_width() + gap) / row.len() as f32 - gap;
-                        for &(id, label, key) in row {
-                            let button = Button::new(RichText::new(label).size(14.))
-                                .shortcut_text(key.name())
-                                .selected(self.active_tool == Some(id))
-                                .corner_radius(7);
-                            if ui.add_sized([width, 36.], button).clicked() {
-                                self.toggle_tool(id);
-                            }
-                        }
-                    });
-                }
-                if let Some(error) = self.hub.file_error.lock().unwrap().as_deref() {
-                    ui.colored_label(Color32::LIGHT_RED, error);
-                }
-                ui.separator();
-                let Some(tool) = self.active_tool else {
-                    ui.weak("选择上方工具展开操作面板");
-                    return;
-                };
-                // Keep navigation fixed and remember each panel's own scroll position.
-                egui::ScrollArea::vertical()
-                    .id_salt(tool)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.show_tool(ui, tool));
-            },
-        );
-        if let Some(time) = self.device.take_time_update(self.active_tool != Some(Tool::Time)) {
+                    if self.hub.file_opening() {
+                        ui.colored_label(
+                            Color32::from_rgb(117, 212, 255),
+                            "正在打开系统文件管理器…",
+                        );
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    }
+                    if let Some(error) = self.hub.file_error.lock().unwrap().as_deref() {
+                        ui.colored_label(Color32::LIGHT_RED, error);
+                    }
+                    ui.separator();
+                    let Some(tool) = self.active_tool else {
+                        ui.weak("选择上方工具展开操作面板 · 左侧画面支持点击与拖动");
+                        return;
+                    };
+                    // Keep navigation fixed and remember each panel's own scroll position.
+                    egui::ScrollArea::vertical()
+                        .id_salt(tool)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.show_tool(ui, tool));
+                },
+            );
+        }
+        if let Some(time) = self.device.take_time_update(collapsed || self.active_tool != Some(Tool::Time)) {
             let _ = self.hub.events.send(GuiEvent::Time(time));
         }
     }
@@ -747,6 +1027,22 @@ impl SimulatorApp {
                     });
                     ui.weak("关机后窗口会保留，按 F7 可再次开机。");
                 });
+                if self.picker.is_some() {
+                    let saving = self.save_name.is_some() && self.hub.save_pending();
+                    section(ui, "启动器", |ui| {
+                        let label = if self.save_name.is_some() {
+                            "保存并返回启动器"
+                        } else {
+                            "返回启动器"
+                        };
+                        if ui.add_enabled_ui(!saving, |ui| action(ui, label)).inner {
+                            self.request_return_to_launcher();
+                        }
+                        if self.save_name.is_none() {
+                            ui.weak("返回后将清空本次临时数据。");
+                        }
+                    });
+                }
                 if let Some((percent, charging)) = self.hub.battery_state() {
                     self.device.sync_battery(percent, charging);
                 }
@@ -860,33 +1156,39 @@ impl SimulatorApp {
 impl App for SimulatorApp {
     fn raw_input_hook(
         &mut self,
-        _ctx: &eframe::egui::Context,
+        ctx: &eframe::egui::Context,
         raw_input: &mut eframe::egui::RawInput,
     ) {
         if (self.picker.is_some() && !self.in_session) || self.closing { return; }
         let screen_rect = self.current_screen_rect;
         if self.firmware.full_support() && self.power == PowerState::Running && !raw_input.dropped_files.is_empty() {
+            self.sidebar_collapsed = false;
+            self.expand_button_rect = None;
             self.active_tool = Some(Tool::Install);
             self.installer.drop_files(&raw_input.dropped_files, &self.hub);
         }
         use egui::{Event, PointerButton};
         for event in &raw_input.events {
             match *event {
-                Event::Key { key, pressed: true, repeat: false, .. } => {
+                Event::Key { key, pressed: true, repeat: false, modifiers, .. } if !modifiers.any() => {
                     if self.power == PowerState::Off && key == Key::F7 {
                         let _ = self.hub.events.send(GuiEvent::Power(PowerAction::On));
                     } else if self.power == PowerState::Running {
                         if key == Key::Escape {
-                            self.active_tool = None;
+                            if !egui::Popup::is_any_open(ctx)
+                                && !ctx.egui_wants_keyboard_input()
+                                && !self.sidebar_collapsed
+                            {
+                                if self.active_tool.is_some() {
+                                    self.active_tool = None;
+                                } else {
+                                    self.sidebar_collapsed = true;
+                                }
+                            }
                         } else if let Some(&(tool, _, _)) = tools(self.firmware.support()).iter().find(|t| t.2 == key) {
                             self.toggle_tool(tool);
                         }
                     }
-                }
-                Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. }
-                    if self.power == PowerState::Running =>
-                {
-                    self.toggle_tool(tools(self.firmware.support())[0].0);
                 }
                 Event::PointerMoved(pos) => {
                     self.handle_pointer(PointerAction::Move, pos, screen_rect);
@@ -897,6 +1199,13 @@ impl App for SimulatorApp {
                     pressed,
                     ..
                 } => {
+                    if pressed
+                        && self.sidebar_collapsed
+                        && self.power == PowerState::Running
+                        && self.expand_button_rect.is_some_and(|r| r.contains(pos))
+                    {
+                        continue;
+                    }
                     let action = if pressed {
                         PointerAction::Press
                     } else {
@@ -973,6 +1282,7 @@ impl App for SimulatorApp {
                 let visible = self
                     .scroll
                     .as_ref()
+                    .filter(|s| !s.strip.is_empty())
                     .map_or(self.previous.as_slice(), Scroll::visible);
                 Scroll::between(visible, &bgr)
             } else {
@@ -993,17 +1303,16 @@ impl App for SimulatorApp {
         if let Some(fade) = &mut self.boot_fade {
             if fade.running {
                 let changed = fade.advance(&self.previous);
-                if self.texture.is_none() {
-                    set_image(&ctx, &mut self.texture, &fade.current);
-                } else if changed {
-                    let patch = ColorImage::from_gray_iter([128, 144], logo_pixels(&fade.current));
-                    self.texture.as_mut().unwrap().set_partial(
-                        [104, 168],
-                        patch,
-                        TextureOptions::NEAREST,
-                    );
+                match &mut self.texture {
+                    None => set_image(&ctx, &mut self.texture, &fade.current),
+                    Some(tex) if changed => {
+                        let patch =
+                            ColorImage::from_gray_iter([128, 144], logo_pixels(&fade.current));
+                        tex.set_partial([104, 168], patch, TextureOptions::NEAREST);
+                    }
+                    Some(_) => {}
                 }
-                ctx.request_repaint();
+                ctx.request_repaint_after(Duration::from_millis(16));
             }
         }
 
@@ -1023,22 +1332,25 @@ impl App for SimulatorApp {
             }
             if progress < 1.0 {
                 ctx.request_repaint();
-            } else if self.trace && !scroll.reported {
-                crate::logged(&self.hub.log, || eprintln!(
-                    "[scroll] dy={} changes={} ms={:.2}",
-                    scroll.shift,
-                    scroll.changes,
-                    elapsed * 1000.0
-                ));
-                scroll.reported = true;
+            } else {
+                // Once settled at the final viewport, `self.previous` holds the
+                // exact visible frame; release the tall staging strip (~800 KiB).
+                if !scroll.strip.is_empty() {
+                    scroll.strip = Vec::new();
+                }
+                if self.trace && !scroll.reported {
+                    crate::logged(&self.hub.log, || eprintln!(
+                        "[scroll] dy={} changes={} ms={:.2}",
+                        scroll.shift,
+                        scroll.changes,
+                        elapsed * 1000.0
+                    ));
+                    scroll.reported = true;
+                }
             }
         }
 
-        self.layout_window(ui);
-        if let Some(texture) = &self.texture {
-            ui.painter()
-                .image(texture.id(), self.current_screen_rect, uv, Color32::WHITE);
-        }
+        self.layout_window_with_screen(ui, Some(uv));
     }
 }
 
@@ -1070,7 +1382,9 @@ fn set_image(ctx: &Context, texture: &mut Option<TextureHandle>, pixels: &[u8]) 
 
 fn logo_pixels(frame: &[u8]) -> impl Iterator<Item = u8> + '_ {
     frame
-        .chunks_exact(ROW)
+        .as_chunks::<ROW>()
+        .0
+        .iter()
         .skip(168)
         .take(144)
         .flat_map(|row| row[104 * 3..232 * 3].iter().step_by(3).copied())
@@ -1092,7 +1406,9 @@ impl BootSequence {
             if data.len() != 4 + 128 * 144 * 4
                 || data[..4] != [5, 0, 2, 18]
                 || data[4..]
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|p| p[0] != p[1] || p[1] != p[2])
             {
                 return None;
@@ -1156,8 +1472,8 @@ impl BootFade {
     fn logo_peak(pixels: &[u8]) -> Option<u8> {
         let mut lit = 0;
         let mut peak = 0;
-        for (i, p) in pixels.chunks_exact(3).enumerate() {
-            if p == [0, 0, 0] {
+        for (i, p) in pixels.as_chunks::<3>().0.iter().enumerate() {
+            if *p == [0, 0, 0] {
                 continue;
             }
             if !(108..228).contains(&(i % SCREEN_W))
@@ -1236,13 +1552,17 @@ impl BootFade {
             let mut changed = false;
             for (row, (left, right)) in self
                 .current
-                .chunks_exact_mut(ROW)
+                .as_chunks_mut::<ROW>()
+                .0
+                .iter_mut()
                 .skip(168)
                 .take(144)
-                .zip(a.chunks_exact(128).zip(b.chunks_exact(128)))
+                .zip(a.as_chunks::<128>().0.iter().zip(b.as_chunks::<128>().0.iter()))
             {
                 for (pixel, (&x, &y)) in row[104 * 3..232 * 3]
-                    .chunks_exact_mut(3)
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
                     .zip(left.iter().zip(right))
                 {
                     let value = ((x as f32 * (1. - t) + y as f32 * t) * gain).round() as u8;
@@ -1309,7 +1629,7 @@ impl Scroll {
         // rows than that can never match. This cheap scan rejects ordinary
         // in-place updates before hashing every row of both frames.
         let mut differing = 0usize;
-        for (a, b) in old.chunks_exact(ROW).zip(new.chunks_exact(ROW)) {
+        for (a, b) in old.as_chunks::<ROW>().0.iter().zip(new.as_chunks::<ROW>().0.iter()) {
             if a != b {
                 differing += 1;
                 if differing >= 20 {
@@ -1320,13 +1640,13 @@ impl Scroll {
         if differing < 20 {
             return None;
         }
-        let mut rows = std::collections::HashMap::new();
-        for (y, row) in old.chunks_exact(ROW).enumerate() {
-            rows.entry(row).and_modify(|v| *v = None).or_insert(Some(y));
+        let mut rows = std::collections::HashMap::with_capacity(SCREEN_H);
+        for (y, row) in old.as_chunks::<ROW>().0.iter().enumerate() {
+            rows.entry(row.as_slice()).and_modify(|v| *v = None).or_insert(Some(y));
         }
         let mut votes = [0usize; 2 * SCREEN_H];
-        for (y, row) in new.chunks_exact(ROW).enumerate() {
-            if let Some(Some(prev)) = rows.get(row) {
+        for (y, row) in new.as_chunks::<ROW>().0.iter().enumerate() {
+            if let Some(Some(prev)) = rows.get(row.as_slice()) {
                 votes[SCREEN_H + y - prev] += 1;
             }
         }
@@ -1361,7 +1681,9 @@ impl Scroll {
 fn bgr_image(bgr: &[u8]) -> ColorImage {
     debug_assert_eq!(bgr.len() % ROW, 0);
     let pixels = bgr
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|p| Color32::from_rgb(p[2], p[1], p[0]))
         .collect();
     ColorImage::new([SCREEN_W, bgr.len() / ROW], pixels)
@@ -1415,11 +1737,18 @@ mod tests {
         for index in 1..=24 {
             let source = &fade.sequence.as_ref().unwrap().0[index];
             for (row, pixels) in image
-                .chunks_exact_mut(ROW)
+                .as_chunks_mut::<ROW>()
+                .0
+                .iter_mut()
                 .skip(168)
-                .zip(source.chunks_exact(128))
+                .zip(source.as_chunks::<128>().0.iter())
             {
-                for (pixel, &value) in row[104 * 3..232 * 3].chunks_exact_mut(3).zip(pixels) {
+                for (pixel, &value) in row[104 * 3..232 * 3]
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(pixels)
+                {
                     pixel.fill(value);
                 }
             }
@@ -1459,7 +1788,7 @@ mod tests {
     #[test]
     fn scroll_preserves_both_endpoints_and_rejects_page_changes() {
         let mut pixels = vec![0; FRAME_BYTES + 90 * ROW];
-        for (y, row) in pixels.chunks_exact_mut(ROW).enumerate() {
+        for (y, row) in pixels.as_chunks_mut::<ROW>().0.iter_mut().enumerate() {
             row[..2].copy_from_slice(&(y as u16).to_le_bytes());
         }
         let a = &pixels[..FRAME_BYTES];
@@ -1515,8 +1844,9 @@ mod tests {
             let patches = &out.textures_delta.set[&texture.id()];
             assert_eq!(patches.len(), 1);
             let patch = &patches[0];
-            assert_eq!(patch.pos, (last - first + 1 <= SCREEN_H / 2).then_some([0, first]));
-            assert_eq!(patch.image.resolution(), [SCREEN_W, last - first + 1]);
+            let rows = last - first + 1;
+            assert_eq!(patch.pos, (rows <= SCREEN_H / 2).then_some([0, first]));
+            assert_eq!(patch.image.resolution(), [SCREEN_W, rows]);
             previous = next;
         }
         let out = ctx.run_ui(egui::RawInput::default(), |_| update_rows(&mut texture, &previous, &previous));
@@ -1620,6 +1950,7 @@ mod tests {
                 }
                 app.raw_input_hook(&ctx, &mut raw);
                 assert_eq!(app.active_tool, Some(tool));
+                assert!(!app.sidebar_collapsed);
             }
             let mut raw = RawInput::default();
             raw.events.push(Event::PointerButton {
@@ -1627,7 +1958,10 @@ mod tests {
             });
             app.active_tool = None;
             app.raw_input_hook(&ctx, &mut raw);
-            assert_eq!(app.active_tool, Some(default));
+            assert_eq!(app.active_tool, None);
+            app.active_tool = Some(Tool::Activity);
+            app.raw_input_hook(&ctx, &mut raw);
+            assert_eq!(app.active_tool, Some(Tool::Activity));
             assert!(events.try_recv().is_err());
         }
     }
@@ -1703,6 +2037,30 @@ mod tests {
                 assert_eq!(labels.contains(&label), panel == tool, "{label} in {tool:?}");
             }
         }
+        // Also verify 540x360 with a save bar + no-panel hint and collapsed mode separation.
+        app.save_name = Some("长名称存档测试_用于检查截断不越界".into());
+        app.active_tool = None;
+        let min_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(540., 360.));
+        let out = ctx.run_ui(
+            RawInput { screen_rect: Some(min_rect), ..RawInput::default() },
+            |ui| app.layout_window(ui),
+        );
+        assert!(app.current_screen_rect.right() <= 240.);
+        for shape in &out.shapes {
+            if let Shape::Text(t) = &shape.shape {
+                let rect = t.galley.rect.translate(t.pos.to_vec2());
+                assert!(rect.left() >= 240. && rect.right() <= 540., "{}: {rect:?}", t.galley.text());
+            }
+        }
+        assert!(has_text_containing(&out, "左侧画面支持点击与拖动"));
+
+        app.sidebar_collapsed = true;
+        let out = ctx.run_ui(
+            RawInput { screen_rect: Some(min_rect), ..RawInput::default() },
+            |ui| app.layout_window(ui),
+        );
+        assert_eq!(app.current_screen_rect, display_rect(min_rect));
+        assert!(find_text_center(&out, "« 工具").is_some());
         assert!(events.try_recv().is_err());
     }
 
@@ -1842,7 +2200,8 @@ mod tests {
             ("模拟连接", vec![]),
             ("重新连接并同步", vec![Link(Connected), Steps(3480), Goal(8000)]),
             ("断开连接", vec![Link(Offline)]),
-            ("解除配对并清除示例数据", vec![Link(Unpaired)]),
+            ("解除配对并清除示例数据", vec![]),
+            ("确认解除配对", vec![Link(Unpaired)]),
             ("电源", vec![]),
             ("跟随系统电量", vec![GuiEvent::Battery(BatterySetting::Host)]),
         ] {
@@ -1974,7 +2333,7 @@ mod tests {
     #[test]
     fn reversal_starts_at_visible_rows_without_gaps() {
         let mut page = vec![0; FRAME_BYTES + 220 * ROW];
-        for (i, row) in page.chunks_exact_mut(ROW).enumerate() {
+        for (i, row) in page.as_chunks_mut::<ROW>().0.iter_mut().enumerate() {
             row[..2].copy_from_slice(&(i as u16).to_le_bytes());
         }
         let first = &page[..FRAME_BYTES];
@@ -2120,5 +2479,488 @@ mod tests {
             }
         );
         assert!(events.try_recv().is_err());
+    }
+
+    fn find_text_center(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+    }
+
+    fn has_text_containing(out: &egui::FullOutput, needle: &str) -> bool {
+        out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(needle))
+        })
+    }
+
+    #[test]
+    fn sidebar_collapses_expands_and_uncollapses_for_shortcuts_errors_and_power_off() {
+        use egui::{Event, PointerButton, RawInput};
+        let (mut app, events) = test_app();
+        let ctx = Context::default();
+        crate::companion::install_test_font(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720., 600.));
+        let render = |app: &mut SimulatorApp, input: Vec<Event>| {
+            let mut raw = RawInput {
+                screen_rect: Some(screen),
+                events: input,
+                ..Default::default()
+            };
+            app.raw_input_hook(&ctx, &mut raw);
+            ctx.run_ui(raw, |ui| app.layout_window(ui))
+        };
+        let click = |app: &mut SimulatorApp, label: &str| {
+            let _ = render(app, vec![]);
+            let out = render(app, vec![]);
+            let pos = find_text_center(&out, label)
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            for pressed in [true, false] {
+                let _ = render(
+                    app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+
+        click(&mut app, "收起 »");
+        assert!(app.sidebar_collapsed);
+        let out = render(&mut app, vec![]);
+        assert_eq!(app.current_screen_rect, display_rect(screen));
+        assert!(find_text_center(&out, "« 工具").is_some());
+        assert!(find_text_center(&out, "模拟连接").is_none());
+
+        click(&mut app, "« 工具");
+        assert!(!app.sidebar_collapsed);
+        let out = render(&mut app, vec![]);
+        assert_eq!(app.current_screen_rect, default_rect());
+        assert!(find_text_center(&out, "模拟连接").is_some());
+
+        // First Esc closes active tool; second Esc collapses the sidebar.
+        app.active_tool = Some(Tool::Connection);
+        let key_ev = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let _ = render(&mut app, vec![key_ev(Key::Escape)]);
+        assert_eq!(app.active_tool, None);
+        assert!(!app.sidebar_collapsed);
+        let out = render(&mut app, vec![]);
+        assert!(has_text_containing(&out, "左侧画面支持点击与拖动"));
+
+        let _ = render(&mut app, vec![key_ev(Key::Escape)]);
+        assert!(app.sidebar_collapsed);
+
+        // Tool shortcut while collapsed uncollapses and opens that tool, even if previously active.
+        app.active_tool = Some(Tool::Connection);
+        let _ = render(&mut app, vec![key_ev(Key::F6)]);
+        assert!(!app.sidebar_collapsed);
+        assert_eq!(app.active_tool, Some(Tool::Connection));
+
+        app.sidebar_collapsed = true;
+        let _ = render(&mut app, vec![key_ev(Key::F8)]);
+        assert!(!app.sidebar_collapsed);
+        assert_eq!(app.active_tool, Some(Tool::Activity));
+
+        // Incoming file error uncollapses the sidebar so the error is visible.
+        app.sidebar_collapsed = true;
+        app.hub.file_error("目录打开失败".into());
+        let out = render(&mut app, vec![]);
+        assert!(!app.sidebar_collapsed);
+        assert!(has_text_containing(&out, "目录打开失败"));
+
+        // Powered-off state always keeps the sidebar visible and shows the off hint on screen.
+        app.sidebar_collapsed = true;
+        app.hub.set_power(PowerState::Off);
+        let raw = RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()));
+        assert!(find_text_center(&out, "开机  F7").is_some());
+        assert!(has_text_containing(&out, "已关机 · 按 F7 重新开机"));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn save_now_and_expandable_save_error_toggle_and_reset_on_success() {
+        use egui::{Event, PointerButton, RawInput};
+        let (mut app, events) = test_app();
+        app.save_name = Some("日常存档".into());
+        let ctx = Context::default();
+        crate::companion::install_test_font(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720., 600.));
+        let render = |app: &mut SimulatorApp, input: Vec<Event>| {
+            let raw = RawInput {
+                screen_rect: Some(screen),
+                events: input,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| app.layout_window(ui))
+        };
+        let click = |app: &mut SimulatorApp, label: &str| {
+            let _ = render(app, vec![]);
+            let out = render(app, vec![]);
+            let pos = find_text_center(&out, label)
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            for pressed in [true, false] {
+                let _ = render(
+                    app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+
+        click(&mut app, "保存");
+        assert_eq!(events.try_recv(), Ok(GuiEvent::SaveNow));
+        assert!(events.try_recv().is_err());
+
+        app.hub.set_save_status(Err("磁盘空间不足".into()));
+        let out = render(&mut app, vec![]);
+        assert!(find_text_center(&out, "保存失败 · 查看原因").is_some());
+        assert!(!app.show_save_error);
+        assert!(!has_text_containing(&out, "磁盘空间不足"));
+
+        click(&mut app, "保存失败 · 查看原因");
+        assert!(app.show_save_error);
+        let out = render(&mut app, vec![]);
+        assert!(has_text_containing(&out, "磁盘空间不足"));
+
+        click(&mut app, "保存失败 · 查看原因");
+        assert!(!app.show_save_error);
+
+        click(&mut app, "保存失败 · 查看原因");
+        assert!(app.show_save_error);
+        app.hub.set_save_status(Ok("已保存 12:34:56".into()));
+        let out = render(&mut app, vec![]);
+        assert!(!app.show_save_error);
+        assert!(has_text_containing(&out, "已保存 12:34:56"));
+    }
+
+    #[test]
+    fn close_failure_retry_resends_save_and_close() {
+        use egui::{Event, PointerButton, RawInput};
+        let (mut app, events) = test_app();
+        app.save_name = Some("日常存档".into());
+        app.begin_close();
+        assert_eq!(events.try_recv(), Ok(GuiEvent::SaveAndClose));
+        app.hub.close_failed("写入被占用".into());
+
+        let ctx = Context::default();
+        crate::companion::install_test_font(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720., 600.));
+        let render = |app: &mut SimulatorApp, input: Vec<Event>| {
+            let raw = RawInput {
+                screen_rect: Some(screen),
+                events: input,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                assert!(app.handle_close(ui));
+            })
+        };
+        let _ = render(&mut app, vec![]);
+        let out = render(&mut app, vec![]);
+        let pos = find_text_center(&out, "重试保存").expect("missing 重试保存 button");
+        for pressed in [true, false] {
+            let _ = render(
+                &mut app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert!(app.closing);
+        assert!(app.hub.saves.lock().unwrap().close_error.is_none());
+        assert_eq!(events.try_recv(), Ok(GuiEvent::SaveAndClose));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn power_panel_return_to_launcher_and_file_opening_feedback() {
+        use egui::{Event, PointerButton, RawInput};
+        let (mut app, events) = test_app();
+        let (picker, _requests) =
+            crate::saves::Picker::new(std::path::Path::new("."), &test_firmware(false));
+        app.picker = Some(picker);
+        app.in_session = true;
+        app.active_tool = Some(Tool::Power);
+
+        let ctx = Context::default();
+        crate::companion::install_test_font(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720., 600.));
+        let render = |app: &mut SimulatorApp, input: Vec<Event>| {
+            let raw = RawInput {
+                screen_rect: Some(screen),
+                events: input,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| app.layout_window(ui))
+        };
+        let click = |app: &mut SimulatorApp, label: &str| {
+            let _ = render(app, vec![]);
+            let out = render(app, vec![]);
+            let pos = find_text_center(&out, label)
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            for pressed in [true, false] {
+                let _ = render(
+                    app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+
+        let out = render(&mut app, vec![]);
+        assert!(has_text_containing(&out, "返回后将清空本次临时数据。"));
+        click(&mut app, "返回启动器");
+        assert_eq!(events.try_recv(), Ok(GuiEvent::ReturnToLauncher));
+
+        app.save_name = Some("我的存档".into());
+        click(&mut app, "保存并返回启动器");
+        assert_eq!(events.try_recv(), Ok(GuiEvent::ReturnToLauncher));
+
+        click(&mut app, "文件管理 ↗");
+        assert!(app.hub.file_opening());
+        assert_eq!(events.try_recv(), Ok(GuiEvent::OpenFiles));
+        let out = render(&mut app, vec![]);
+        assert!(has_text_containing(&out, "正在打开系统文件管理器…"));
+        app.hub.set_file_opening(false);
+        let out = render(&mut app, vec![]);
+        assert!(!has_text_containing(&out, "正在打开系统文件管理器…"));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn esc_respects_collapsed_state_popups_close_page_and_expand_button_blocks_touch() {
+        use egui::{Event, PointerButton, RawInput};
+        let (mut app, events) = test_app();
+        let ctx = Context::default();
+        crate::companion::install_test_font(&ctx);
+        let key_ev = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+
+        // Esc while already collapsed must not silently clear the remembered panel.
+        app.active_tool = Some(Tool::Time);
+        app.sidebar_collapsed = true;
+        let mut raw = RawInput {
+            events: vec![key_ev(Key::Escape)],
+            ..Default::default()
+        };
+        app.raw_input_hook(&ctx, &mut raw);
+        assert_eq!(app.active_tool, Some(Tool::Time));
+        assert!(app.sidebar_collapsed);
+
+        // Esc while a popup is open must not close the active panel or collapse the sidebar.
+        app.sidebar_collapsed = false;
+        egui::Popup::open_id(&ctx, egui::Id::unique("test_popup"));
+        let mut raw = RawInput {
+            events: vec![key_ev(Key::Escape)],
+            ..Default::default()
+        };
+        app.raw_input_hook(&ctx, &mut raw);
+        assert_eq!(app.active_tool, Some(Tool::Time));
+        assert!(!app.sidebar_collapsed);
+        egui::Popup::close_all(&ctx);
+
+        // Esc on the close-failure page must not mutate tool or sidebar state.
+        app.closing = true;
+        app.hub.close_failed("只读".into());
+        let mut raw = RawInput {
+            events: vec![key_ev(Key::Escape)],
+            ..Default::default()
+        };
+        app.raw_input_hook(&ctx, &mut raw);
+        assert_eq!(app.active_tool, Some(Tool::Time));
+        assert!(!app.sidebar_collapsed);
+        app.closing = false;
+
+        // On a narrow window where "« 工具" overlaps the band screen, clicking it expands
+        // the sidebar without delivering a touch press to the firmware.
+        app.sidebar_collapsed = true;
+        let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(252., 360.));
+        let render = |app: &mut SimulatorApp, input: Vec<Event>| {
+            let mut raw = RawInput {
+                screen_rect: Some(narrow),
+                events: input,
+                ..Default::default()
+            };
+            app.raw_input_hook(&ctx, &mut raw);
+            ctx.run_ui(raw, |ui| app.layout_window(ui))
+        };
+        let _ = render(&mut app, vec![]);
+        let out = render(&mut app, vec![]);
+        let expand = find_text_center(&out, "« 工具").expect("missing expand button");
+        assert!(app.current_screen_rect.contains(expand));
+        for pressed in [true, false] {
+            let _ = render(
+                &mut app,
+                vec![
+                    Event::PointerMoved(expand),
+                    Event::PointerButton {
+                        pos: expand,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert!(!app.sidebar_collapsed);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn save_now_dedupes_while_saving_return_failure_expands_and_disconnect_recovers() {
+        use egui::{Event, PointerButton, RawInput};
+        let (mut app, events) = test_app();
+        let (picker, _requests) =
+            crate::saves::Picker::new(std::path::Path::new("."), &test_firmware(false));
+        app.picker = Some(picker);
+        app.in_session = true;
+        app.active_tool = Some(Tool::Power);
+        let ctx = Context::default();
+        crate::companion::install_test_font(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720., 600.));
+        let render = |app: &mut SimulatorApp, input: Vec<Event>| {
+            let raw = RawInput {
+                screen_rect: Some(screen),
+                events: input,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| app.layout_window(ui))
+        };
+        let click = |app: &mut SimulatorApp, label: &str| {
+            let _ = render(app, vec![]);
+            let out = render(app, vec![]);
+            let pos = find_text_center(&out, label)
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            for pressed in [true, false] {
+                let _ = render(
+                    app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+
+        // Temporary mode hides the manual save button.
+        let out = render(&mut app, vec![]);
+        assert!(has_text_containing(&out, "临时启动 · 不保存"));
+        assert!(find_text_center(&out, "保存").is_none());
+
+        // Saved mode: clicking "保存" enters pending state and blocks duplicate clicks.
+        app.save_name = Some("日常存档".into());
+        click(&mut app, "保存");
+        assert!(app.hub.save_pending());
+        assert_eq!(events.try_recv(), Ok(GuiEvent::SaveNow));
+        let out = render(&mut app, vec![]);
+        assert!(has_text_containing(&out, "正在保存…"));
+        click(&mut app, "保存中…");
+        assert!(events.try_recv().is_err());
+
+        // Completion clears save_pending.
+        app.hub.set_save_status(Ok("已保存 10:00:00".into()));
+        assert!(!app.hub.save_pending());
+        let out = render(&mut app, vec![]);
+        assert!(find_text_center(&out, "保存").is_some());
+
+        // Failing ReturnToLauncher automatically expands the save error details.
+        click(&mut app, "保存并返回启动器");
+        assert!(app.hub.save_pending());
+        assert_eq!(events.try_recv(), Ok(GuiEvent::ReturnToLauncher));
+        app.hub.set_save_status(Err("手环尚未就绪，请稍后重试。".into()));
+        let out = render(&mut app, vec![]);
+        assert!(!app.hub.save_pending());
+        assert!(app.show_save_error);
+        assert!(has_text_containing(&out, "手环尚未就绪，请稍后重试。"));
+
+        // Dropping the engine receiver must never leave save_pending, file_opening, or close stuck.
+        drop(events);
+        click(&mut app, "保存");
+        assert!(!app.hub.save_pending());
+        let out = render(&mut app, vec![]);
+        assert!(has_text_containing(&out, "手环引擎已断开"));
+
+        app.toggle_tool(Tool::Files);
+        assert!(!app.hub.file_opening());
+        assert_eq!(app.hub.last_file_error().as_deref(), Some("手环引擎已断开"));
+
+        app.closing = true;
+        app.hub.close_failed("磁盘只读".into());
+        let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(app.handle_close(ui));
+        });
+        let out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(app.handle_close(ui));
+        });
+        let discard = find_text_center(&out, "不保存并退出").expect("missing discard button");
+        for pressed in [true, false] {
+            let _ = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        Event::PointerMoved(discard),
+                        Event::PointerButton {
+                            pos: discard,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(app.handle_close(ui));
+                },
+            );
+        }
+        assert!(app.hub.should_close());
     }
 }

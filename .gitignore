@@ -6,6 +6,7 @@
 /rust/runtime/
 /rust/vendor/
 **/saves/
+**/firmwares/
 **/.n67*
 *.bin
 *.img

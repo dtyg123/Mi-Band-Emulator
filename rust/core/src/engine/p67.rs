@@ -223,7 +223,7 @@ fn decode(bytes: &[u8]) -> [u32; 54] {
 }
 
 fn restore(s: &mut EngineState, ptr: u64) {
-    let Some(bytes) = s.read_bytes(ptr, FRAME) else {
+    let Some(bytes) = s.read_array::<FRAME>(ptr) else {
         s.set_error(format!("P67CN: invalid context {ptr:#x}"));
         return;
     };
@@ -241,7 +241,7 @@ pub(super) fn switch(s: &mut EngineState, op: u32, save: u64, next: u64) {
         }
     }
     // SVC is handled here, so mirror the scheduler's running-task update.
-    if let Some(task) = s.read_bytes(READY, 4) { s.write_bytes(RUNNING, &task); }
+    if let Some(task) = s.read_array::<4>(READY) { s.write_bytes(RUNNING, &task); }
     s.switches += 1;
     restore(s, if op == 1 { save } else { next });
 }
@@ -298,9 +298,15 @@ unsafe extern "C" fn emit(_: CpuHandle, addr: u64, _: u32, ud: *mut c_void) {
     let s = &mut *ud.cast::<EngineState>();
     if s.log.len() >= 4 * 1024 * 1024 { return; }
     let arg = s.ops.reg_read(reg::R1);
-    if addr == 0xc1ed83c { s.log.push(arg as u8); }
-    else if let Some(bytes) = s.read_bytes(arg, s.ops.reg_read(reg::R2).min(4096) as usize) {
-        s.log.extend(bytes);
+    if addr == 0xc1ed83c {
+        s.log.push(arg as u8);
+    } else {
+        let len = s.ops.reg_read(reg::R2).min(4096) as usize;
+        let start = s.log.len();
+        s.log.resize(start + len, 0);
+        if s.ops.mem_read(arg, &mut s.log[start..]).is_err() {
+            s.log.truncate(start);
+        }
     }
 }
 

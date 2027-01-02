@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -225,7 +225,10 @@ impl Default for BluetoothBridge {
 pub fn json_line(packets: &[HciTxPacket]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
-    let mut out = String::with_capacity(packets.len().saturating_mul(128));
+    let cap = packets
+        .iter()
+        .fold(2usize, |acc, p| acc.saturating_add(96).saturating_add(p.bytes.len().saturating_mul(2)));
+    let mut out = String::with_capacity(cap);
     out.push('[');
     for (index, packet) in packets.iter().enumerate() {
         if index != 0 {
@@ -264,8 +267,8 @@ pub struct TcpBridge {
 
 #[derive(Default)]
 struct BridgeState {
-    history: VecDeque<String>,
-    clients: HashMap<usize, mpsc::SyncSender<String>>,
+    history: VecDeque<Arc<str>>,
+    clients: HashMap<usize, mpsc::SyncSender<Arc<str>>>,
     next_id: usize,
 }
 
@@ -345,14 +348,15 @@ impl TcpBridge {
         let Ok(mut guard) = self.state.lock() else {
             return;
         };
+        let shared: Arc<str> = Arc::from(line);
         if guard.history.len() >= DEFAULT_HISTORY_CAPACITY {
             guard.history.pop_front();
         }
-        guard.history.push_back(line.to_string());
+        guard.history.push_back(Arc::clone(&shared));
         // 单一状态锁内完成广播与清理，快照与实时推送不存在重复窗口。
         guard
             .clients
-            .retain(|_, sender| sender.try_send(line.to_string()).is_ok());
+            .retain(|_, sender| sender.try_send(Arc::clone(&shared)).is_ok());
     }
 }
 
@@ -374,7 +378,7 @@ fn spawn_client(
     state: Arc<Mutex<BridgeState>>,
     stream: TcpStream,
     id: usize,
-    receiver: mpsc::Receiver<String>,
+    receiver: mpsc::Receiver<Arc<str>>,
 ) {
     let read_stream = match stream.try_clone() {
         Ok(stream) => stream,
@@ -390,11 +394,13 @@ fn spawn_client(
             let mut writer = stream;
             // 写超时把卡死的慢客户端转化为一次可恢复的写错误，而不是永久泄漏。
             let _ = writer.set_write_timeout(Some(TCP_WRITE_TIMEOUT));
+            let mut frame = Vec::new();
             for line in receiver {
-                let mut data = line.into_bytes();
-                data.push(b'\n');
+                frame.clear();
+                frame.extend_from_slice(line.as_bytes());
+                frame.push(b'\n');
                 if writer
-                    .write_all(&data)
+                    .write_all(&frame)
                     .and_then(|_| writer.flush())
                     .is_err()
                 {
@@ -412,11 +418,11 @@ fn spawn_client(
     let _ = std::thread::Builder::new()
         .name(format!("n67-bt-reader-{id}"))
         .spawn(move || {
-            let mut reader = BufReader::new(read_stream);
-            let mut byte = [0u8; 1];
+            let mut reader = read_stream;
+            let mut scratch = [0u8; 64];
             // 无流量断线只能靠读半区发现；EOF 或读错误都视为客户端断开。
             loop {
-                match reader.read(&mut byte) {
+                match reader.read(&mut scratch) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => continue,
                 }
@@ -684,7 +690,7 @@ mod tests {
     fn tcp_full_client_queue_is_dropped_without_blocking() {
         let state = Arc::new(Mutex::new(BridgeState::default()));
         let (sender, _receiver) = mpsc::sync_channel(1);
-        sender.try_send("already-queued".to_string()).unwrap();
+        sender.try_send(Arc::from("already-queued")).unwrap();
         state.lock().unwrap().clients.insert(7, sender);
         let bridge = TcpBridge {
             state: Arc::clone(&state),
@@ -694,7 +700,7 @@ mod tests {
         };
         bridge.broadcast("new-line");
         assert_eq!(bridge.client_count(), 0);
-        assert_eq!(state.lock().unwrap().history.back().unwrap(), "new-line");
+        assert_eq!(state.lock().unwrap().history.back().map(AsRef::as_ref), Some("new-line"));
     }
 
     #[test]

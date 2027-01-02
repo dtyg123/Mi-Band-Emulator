@@ -8,10 +8,12 @@ import android.net.Uri
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.graphics.RectF
 import android.os.Process
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
@@ -28,6 +30,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -53,6 +56,7 @@ class MainActivity : Activity() {
 
     private lateinit var screenView: ScreenView
     private lateinit var statusText: TextView
+    private lateinit var filesButton: Button
     private lateinit var systemButton: Button
     private val systemPrefs by lazy { getSharedPreferences("firmware", MODE_PRIVATE) }
     private val systems get() = File(noBackupFilesDir, "systems")
@@ -110,6 +114,12 @@ class MainActivity : Activity() {
         }
         val controls = LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
         controls.addView(statusText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        filesButton = Button(this).apply {
+            text = "文件管理"
+            isAllCaps = false
+            setOnClickListener { openBandFiles() }
+        }
+        controls.addView(filesButton)
         systemButton = Button(this).apply {
             text = "系统"
             isAllCaps = false
@@ -188,6 +198,7 @@ class MainActivity : Activity() {
                         }
                     } finally {
                         NativeBridge.nativeClose(handle)
+                        BandDocumentsProvider.notifyRootsChanged(this@MainActivity)
                     }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -521,6 +532,44 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    private fun openBandFiles() {
+        if (!ready || !NativeBridge.nativeFilesReady()) {
+            Toast.makeText(this, "请等待手环启动完成后再打开文件管理。", Toast.LENGTH_SHORT).show()
+            return
+        }
+        BandDocumentsProvider.notifyRootsChanged(this)
+        val rootUri = DocumentsContract.buildRootUri(
+            BandDocumentsProvider.AUTHORITY,
+            BandDocumentsProvider.ROOT_ID,
+        )
+        val docUri = DocumentsContract.buildDocumentUri(BandDocumentsProvider.AUTHORITY, "/")
+        val intents = buildList {
+            add(Intent(Intent.ACTION_VIEW).setDataAndType(rootUri, DocumentsContract.Root.MIME_TYPE_ITEM))
+            add(Intent(Intent.ACTION_VIEW).setData(rootUri))
+            add(Intent(Intent.ACTION_VIEW).setData(docUri))
+            add(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    putExtra(DocumentsContract.EXTRA_INITIAL_URI, rootUri)
+                }
+            })
+        }
+        for (intent in intents) {
+            try {
+                startActivity(intent)
+                return
+            } catch (_: android.content.ActivityNotFoundException) {
+                // Try the next standard system Files entry point.
+            }
+        }
+        Toast.makeText(
+            this,
+            "未找到系统文件管理器，可在系统「文件」应用侧边栏中打开「小米手环文件」。",
+            Toast.LENGTH_LONG,
+        ).show()
+    }
+
     private suspend fun postUi(action: () -> Unit) {
         withContext(Dispatchers.Main.immediate) { action() }
     }
@@ -534,7 +583,10 @@ class MainActivity : Activity() {
         var awaitingReply = false
         var power = NativeBridge.RUNNING
         while (scope.isActive) {
-            if (!visible.value) visible.first { it }
+            if (!visible.value && BandDocumentsProvider.activeRequests.value <= 0) {
+                combine(visible, BandDocumentsProvider.activeRequests) { vis, req -> vis || req > 0 }
+                    .first { it }
+            }
             val command = if (power == NativeBridge.OFF) powerRequests.receive() else powerRequests.tryReceive().getOrNull()
             if (command != null) NativeBridge.nativePower(handle, command)
             while (true) {
@@ -568,6 +620,7 @@ class MainActivity : Activity() {
                     changes.clear()
                     powerRequests.tryReceive()
                     if (state != NativeBridge.SHUTTING_DOWN) screenView.clearFrame()
+                    BandDocumentsProvider.notifyRootsChanged(this@MainActivity)
                     statusText.text = when (state) {
                         NativeBridge.OFF -> "手环已关机 · 点击开机"
                         NativeBridge.SHUTTING_DOWN -> "正在关闭手环系统…"
@@ -576,6 +629,7 @@ class MainActivity : Activity() {
                 }
             }
             if (state == NativeBridge.OFF || state == NativeBridge.RESTARTING) continue
+            if (!visible.value) continue
             val now = SystemClock.uptimeMillis()
             if (now >= nextFrame) {
                 val applied = awaitingReply && NativeBridge.nativeCompanionApplied(handle)
@@ -607,6 +661,7 @@ class MainActivity : Activity() {
                         if (!ready && state == NativeBridge.RUNNING) {
                             updateCompanionStatus()
                             ready = true
+                            BandDocumentsProvider.notifyRootsChanged(this@MainActivity)
                         }
                         screenView.updateFrame(pixels)
                     }
@@ -660,6 +715,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         engineScope.cancel()
+        if (::screenView.isInitialized) screenView.clearFrame()
     }
 
     /** Renders the tightly packed BGR framebuffer as an ARGB bitmap. */
@@ -684,13 +740,15 @@ class MainActivity : Activity() {
         override fun onTouchEvent(event: MotionEvent) = handleTouch(event, bounds)
 
         fun clearFrame() {
+            bitmap?.recycle()
             bitmap = null
             invalidate()
         }
 
         fun updateFrame(colors: IntArray) {
             var bmp = bitmap
-            if (bmp == null || bmp.width != SCREEN_W || bmp.height != SCREEN_H) {
+            if (bmp == null || bmp.isRecycled || bmp.width != SCREEN_W || bmp.height != SCREEN_H) {
+                bmp?.recycle()
                 bmp = Bitmap.createBitmap(SCREEN_W, SCREEN_H, Bitmap.Config.ARGB_8888)
                 bitmap = bmp
             }
@@ -701,12 +759,15 @@ class MainActivity : Activity() {
 
         fun toArgb(bgr: ByteArray): IntArray {
             var i = 0
-            while (i < pixels.size) {
-                val b = bgr[i * 3].toInt() and 0xFF
-                val g = bgr[i * 3 + 1].toInt() and 0xFF
-                val r = bgr[i * 3 + 2].toInt() and 0xFF
-                pixels[i] = Color.argb(255, r, g, b)
+            var src = 0
+            val count = pixels.size
+            while (i < count) {
+                val b = bgr[src].toInt() and 0xFF
+                val g = bgr[src + 1].toInt() and 0xFF
+                val r = bgr[src + 2].toInt() and 0xFF
+                pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                 i++
+                src += 3
             }
             return pixels
         }

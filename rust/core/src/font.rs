@@ -17,8 +17,6 @@ pub struct FontLine {
     pub oy: i16,
     pub chars: BTreeMap<i16, u32>,
     pub bbox: [i32; 4],
-    pub frame: u64,
-    pub glyphs: Vec<(u32, i32, i32)>,
     pub dx: i32,
     pub dy: i32,
     pub offs: BTreeMap<i16, (i32, i32)>,

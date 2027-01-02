@@ -151,6 +151,9 @@ impl Cpu {
     pub fn ops(&self) -> CpuOps {
         CpuOps(self.bus.clone())
     }
+    pub fn release_caches(&mut self) {
+        self.blocks.release();
+    }
     pub fn reg_read(&self, id: i32) -> u64 {
         self.ops().reg_read(id)
     }

@@ -52,4 +52,16 @@ object NativeBridge {
 
     /** 关闭引擎。 */
     external fun nativeClose(handle: Long)
+
+    // 共享 VFS 桥接接口（供系统 DocumentsProvider 安全访问运行中手环文件系统）。
+    external fun nativeFilesReady(): Boolean
+    /** 返回 [isDir(0/1), size, modifiedSec]，路径不存在时返回 null。 */
+    external fun nativeFilesStat(path: String): LongArray?
+    /** 返回 "{D|F}\t{size}\t{modifiedSec}\t{name}" 格式数组。 */
+    external fun nativeFilesList(path: String): Array<String>
+    external fun nativeFilesRead(path: String): ByteArray
+    external fun nativeFilesWrite(path: String, data: ByteArray)
+    external fun nativeFilesMkdir(path: String)
+    external fun nativeFilesRename(path: String, newName: String)
+    external fun nativeFilesDelete(path: String)
 }

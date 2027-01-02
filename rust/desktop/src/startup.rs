@@ -1,4 +1,6 @@
 use eframe::egui::{self, vec2, Align, Button, Color32, Label, Layout, RichText, TextEdit, Ui};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -14,7 +16,6 @@ struct EntryCache {
     snapshot: Vec<Entry>,
     name_lower: Vec<String>,
     details: Vec<String>,
-    selected_label: Vec<String>,
     matched: Vec<usize>,
 }
 
@@ -27,11 +28,9 @@ impl EntryCache {
         self.snapshot.extend_from_slice(entries);
         self.name_lower.clear();
         self.details.clear();
-        self.selected_label.clear();
         for entry in entries {
             self.name_lower.push(entry.name.to_lowercase());
             self.details.push(format!("{}  ·  {}", entry.modified, entry.size));
-            self.selected_label.push(format!("已选  {}", entry.name));
         }
     }
 
@@ -71,6 +70,8 @@ pub(crate) struct Startup {
     entries: EntryCache,
     // Edits always refer to the selected id, never a position in the filtered list.
     edit: Option<Edit>,
+    focus_rename: bool,
+    copied_until: Option<Instant>,
 }
 
 const BACKGROUND: Color32 = Color32::from_rgb(22, 25, 31);
@@ -79,6 +80,34 @@ const MUTED: Color32 = Color32::from_rgb(170, 183, 201);
 const ACCENT: Color32 = Color32::from_rgb(128, 210, 255);
 const SELECTED: Color32 = Color32::from_rgb(29, 66, 92);
 const WARNING: Color32 = Color32::from_rgb(255, 154, 151);
+const COPIED: Color32 = Color32::from_rgb(138, 224, 158);
+
+fn existing_dir(path: &Path) -> Option<&Path> {
+    if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent().filter(|parent| parent.is_dir())
+    }
+}
+
+fn open_save_dir(path: &Path) -> bool {
+    let Some(target) = existing_dir(path) else {
+        return false;
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = std::process::Command::new("explorer");
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        let _ = target;
+        return false;
+    }
+    #[cfg(any(target_os = "windows", unix))]
+    cmd.arg(target).spawn().is_ok()
+}
 
 fn choice(text: &str, selected: bool) -> Button<'_> {
     let mut button = Button::new(RichText::new(text).size(15.)).corner_radius(8);
@@ -134,12 +163,67 @@ fn explanation(ui: &mut Ui, title: &str, detail: &str) {
 }
 
 impl Startup {
+    pub(crate) fn start_new_save(&mut self) {
+        *self = Self { persistent: true, creating: true, ..Default::default() };
+    }
+
+    pub(crate) fn reset_keeping_mode(&mut self) {
+        let persistent = self.persistent;
+        *self = Self { persistent, ..Default::default() };
+    }
+
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
     pub(crate) fn using_saves(&self) -> bool {
         self.persistent
+    }
+
+    fn copy_directory(&mut self, ui: &Ui, directory: &str) {
+        ui.ctx().copy_text(directory.to_owned());
+        let delay = Duration::from_millis(1500);
+        self.copied_until = Some(Instant::now() + delay);
+        ui.ctx().request_repaint();
+        ui.ctx().request_repaint_after(delay);
+    }
+
+    fn directory_button(&mut self, ui: &mut Ui, directory: &str) {
+        let now = Instant::now();
+        let copied = match self.copied_until {
+            Some(until) if until > now => {
+                ui.ctx().request_repaint_after(until.saturating_duration_since(now));
+                true
+            }
+            Some(_) => {
+                self.copied_until = None;
+                false
+            }
+            None => false,
+        };
+        let preview = if copied {
+            "已复制存档路径"
+        } else {
+            directory.trim_start().lines().next().unwrap_or_default()
+        };
+        let color = if copied { COPIED } else { MUTED };
+        let resp = ui.scope(|ui| {
+            ui.spacing_mut().button_padding = egui::Vec2::ZERO;
+            ui.spacing_mut().interact_size = egui::Vec2::ZERO;
+            ui.add(Button::new(RichText::new(preview).color(color)).frame(false).truncate())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_ui(|ui| {
+                    ui.label(directory);
+                    ui.weak("左键打开文件夹 · 右键复制路径");
+                })
+        }).inner;
+        if resp.clicked() {
+            if !open_save_dir(Path::new(directory)) {
+                self.copy_directory(ui, directory);
+            }
+        } else if resp.secondary_clicked() {
+            self.copy_directory(ui, directory);
+        }
     }
 
     pub(crate) fn show(
@@ -160,19 +244,6 @@ impl Startup {
             ui.visuals_mut().widgets.noninteractive.fg_stroke.color = Color32::from_gray(235);
             ui.visuals_mut().widgets.inactive.weak_bg_fill = CARD;
             ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 65, 80);
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(22., 34.), egui::Sense::hover());
-                let band = rect.shrink2(vec2(5., 0.));
-                ui.painter().rect_filled(band, 3., SELECTED);
-                let face = rect.shrink2(vec2(2., 4.));
-                ui.painter().rect_filled(face, 9., ACCENT);
-                ui.painter().rect_filled(face.shrink(2.), 7., BACKGROUND);
-                ui.painter().circle_filled(face.center() + vec2(0., 5.), 2., ACCENT);
-                ui.label(RichText::new("手环模拟器启动器").size(21.).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(model).size(16.).color(ACCENT));
-                });
-            });
 
             ui.horizontal(|ui| {
                 let size = [(ui.available_width() - 8.) / 2., if compact { 36. } else { 44. }];
@@ -180,6 +251,7 @@ impl Startup {
                     if ui.add_sized(size, choice(title, self.persistent == saved)).clicked() {
                         self.persistent = saved;
                         self.edit = None;
+                        self.focus_rename = false;
                     }
                 }
             });
@@ -197,7 +269,7 @@ impl Startup {
             if self.persistent {
                 action = self.library(&mut content, entries);
             } else {
-                explanation(&mut content, "从初始状态开机", "退出或返回启动器后，本次数据会清空。");
+                explanation(&mut content, &format!("{model} · 从初始状态开机"), "退出或返回启动器后，本次数据会清空。");
             }
 
             let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(footer)
@@ -233,7 +305,7 @@ impl Startup {
                 } else {
                     line(ui, "请选择存档", ACCENT);
                 }
-                line(ui, directory, MUTED);
+                self.directory_button(ui, directory);
             });
         });
         if let Some(Action::Rename(_, name)) = &action {
@@ -244,6 +316,7 @@ impl Startup {
         }
         if action.is_some() {
             self.edit = None;
+            self.focus_rename = false;
         }
         action
     }
@@ -253,37 +326,60 @@ impl Startup {
             self.search.clear();
             self.selected = None;
             self.edit = None;
+            self.focus_rename = false;
         }
         let mut creating = self.creating || entries.is_empty();
         let mut reset_scroll = false;
+        let mut action = None;
         ui.horizontal(|ui| {
             for (new, label) in [(false, "已有存档"), (true, "新建存档")] {
                 if ui.add_enabled(new || !entries.is_empty(), choice(label, creating == new)).clicked() {
                     self.creating = new;
                     creating = new;
                     self.edit = None;
+                    self.focus_rename = false;
                 }
             }
-            // The library is ordered by last use. Only the power button starts a session.
+            // The library is ordered by last use; clicking resumes it immediately.
             if !creating {
                 if let Some(last) = entries.first() {
-                    if ui.button("继续上次").on_hover_text(format!("选中 {}，再点开机", last.name)).clicked() {
+                    if ui.button("继续上次")
+                        .on_hover_ui(|ui| {
+                            ui.label(format!("直接启动上次存档：{}", last.name));
+                        })
+                        .clicked()
+                    {
                         self.search.clear();
                         self.selected = Some(last.id.clone());
                         self.edit = None;
+                        self.focus_rename = false;
                         reset_scroll = true;
+                        action = Some(Action::Open(last.id.clone()));
                     }
                 }
             }
+            let show_clear = !creating && !self.search.is_empty();
+            let clear_w = if show_clear { 30. + ui.spacing().item_spacing.x } else { 0. };
+            let field_w = (ui.available_width() - clear_w).max(0.);
             let field = if creating {
                 TextEdit::singleline(&mut self.new_name).id_salt("new-name")
                     .hint_text("存档名称（留空自动命名）")
             } else {
                 TextEdit::singleline(&mut self.search).id_salt("search").hint_text("搜索存档名称")
             };
-            if ui.add_sized([ui.available_width(), 30.], field).changed() {
+            if ui.add_sized([field_w, 30.], field).changed() {
                 self.edit = None;
+                self.focus_rename = false;
                 reset_scroll = true;
+            }
+            if show_clear {
+                let clear = Button::new(RichText::new("×").size(15.).color(MUTED));
+                if ui.add_sized([30., 30.], clear).on_hover_text("清空搜索").clicked() {
+                    self.search.clear();
+                    self.edit = None;
+                    self.focus_rename = false;
+                    reset_scroll = true;
+                }
             }
         });
         if creating {
@@ -313,13 +409,13 @@ impl Startup {
         if !selected_visible {
             self.selected = cache.matched.first().map(|&index| entries[index].id.clone());
             self.edit = None;
+            self.focus_rename = false;
         }
         if cache.matched.is_empty() {
             self.entries = cache;
             explanation(ui, "没有匹配的存档", "试试其他名称，或清空搜索框。");
-            return None;
+            return action;
         }
-        let mut action = None;
         let mut list = egui::ScrollArea::vertical().id_salt("startup-list").auto_shrink([false, false]);
         if reset_scroll {
             list = list.vertical_scroll_offset(0.);
@@ -331,37 +427,77 @@ impl Startup {
                     let entry = &entries[index];
                     ui.push_id(&entry.id, |ui| {
                         let selected = self.selected.as_ref() == Some(&entry.id);
-                        egui::Frame::new().fill(if selected { SELECTED } else { CARD })
-                            .corner_radius(9).inner_margin(8).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let size = vec2(ui.available_width(), 32.);
-                                ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-                                    if selected && self.edit.is_some() {
-                                        action = self.editor(ui, entry);
-                                        return;
+                        // Always reserve the 1px stroke so toggling selection never shifts row height.
+                        let frame = egui::Frame::new()
+                            .fill(if selected { SELECTED } else { CARD })
+                            .corner_radius(9)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .stroke(egui::Stroke::new(
+                                1.,
+                                if selected { ACCENT } else { Color32::TRANSPARENT },
+                            ));
+                        let card = frame.show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let size = vec2(ui.available_width(), 32.);
+                            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                                if selected && self.edit.is_some() {
+                                    if let Some(edit_action) = self.editor(ui, entry) {
+                                        action = Some(edit_action);
                                     }
-                                    if ui.button(RichText::new("删除").color(WARNING)).clicked() {
-                                        self.selected = Some(entry.id.clone());
-                                        self.edit = Some(Edit::Delete);
-                                    }
-                                    if ui.button("重命名").clicked() {
-                                        self.selected = Some(entry.id.clone());
-                                        self.edit = Some(Edit::Rename(entry.name.clone()));
-                                    }
-                                    let details = &cache.details[index];
-                                    let shown = if ui.available_width() < 420. { &entry.modified } else { details };
-                                    ui.label(RichText::new(shown).size(12.).color(MUTED)).on_hover_text(details);
-                                    let label = if selected { cache.selected_label[index].as_str() }
-                                        else { entry.name.as_str() };
-                                    let pick = Button::new(RichText::new(label).size(15.))
-                                        .frame(false).truncate();
-                                    if ui.add_sized([ui.available_width(), 32.], pick)
-                                        .on_hover_text(&entry.name).clicked() {
-                                        self.selected = Some(entry.id.clone());
-                                        self.edit = None;
-                                    }
-                                });
+                                    return;
+                                }
+                                if ui.button(RichText::new("删除").color(WARNING)).clicked() {
+                                    self.selected = Some(entry.id.clone());
+                                    self.edit = Some(Edit::Delete);
+                                    self.focus_rename = false;
+                                    ui.ctx().request_repaint();
+                                }
+                                if ui.button("重命名").clicked() {
+                                    self.selected = Some(entry.id.clone());
+                                    self.edit = Some(Edit::Rename(entry.name.clone()));
+                                    self.focus_rename = true;
+                                    ui.ctx().request_repaint();
+                                }
+                                let details = &cache.details[index];
+                                let shown = if ui.available_width() < 420. { &entry.modified } else { details };
+                                let details_resp = ui
+                                    .add(
+                                        Label::new(RichText::new(shown).size(12.).color(MUTED))
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text(details);
+                                let pick = Button::new(RichText::new(&entry.name).size(15.))
+                                    .frame(false).truncate();
+                                let pick_resp = ui.add_sized([ui.available_width(), 32.], pick)
+                                    .on_hover_text(&entry.name);
+                                // egui's `click_count` marks a second click on a row as `count == 3`
+                                // (`triple_clicked`) if any unrelated click happened elsewhere within
+                                // `max_double_click_delay` (it omits `last_last_click_pos`), so treat
+                                // both double- and triple-click on the row as opening it.
+                                let open_click = pick_resp.double_clicked()
+                                    || pick_resp.triple_clicked()
+                                    || details_resp.double_clicked()
+                                    || details_resp.triple_clicked();
+                                if open_click {
+                                    self.selected = Some(entry.id.clone());
+                                    self.edit = None;
+                                    self.focus_rename = false;
+                                    action = Some(Action::Open(entry.id.clone()));
+                                } else if pick_resp.clicked() || details_resp.clicked() {
+                                    self.selected = Some(entry.id.clone());
+                                    self.edit = None;
+                                    self.focus_rename = false;
+                                }
                             });
+                        });
+                        if selected {
+                            let rect = card.response.rect;
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(rect.left() + 4., rect.top() + 6.),
+                                egui::pos2(rect.left() + 7., rect.bottom() - 6.),
+                            );
+                            ui.painter().rect_filled(bar, 1.5, ACCENT);
+                        }
                     });
                 }
             });
@@ -370,16 +506,25 @@ impl Startup {
     }
 
     fn editor(&mut self, ui: &mut Ui, entry: &Entry) -> Option<Action> {
-        if ui.button("取消").clicked() {
+        if ui.button("取消").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.edit = None;
+            self.focus_rename = false;
+            ui.ctx().request_repaint();
             return None;
         }
         match self.edit.as_mut()? {
             Edit::Rename(draft) => {
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let valid = !draft.trim().is_empty() && draft.trim() != entry.name;
                 let save = ui.add_enabled(valid, Button::new("保存")).clicked();
-                ui.add_sized([ui.available_width(), 32.], TextEdit::singleline(draft));
-                save.then(|| Action::Rename(entry.id.clone(), draft.trim().to_owned()))
+                let resp = ui.add_sized([ui.available_width(), 32.], TextEdit::singleline(draft));
+                if self.focus_rename {
+                    resp.request_focus();
+                    self.focus_rename = false;
+                }
+                let valid = !draft.trim().is_empty() && draft.trim() != entry.name;
+                (save || (valid && enter))
+                    .then(|| Action::Rename(entry.id.clone(), draft.trim().to_owned()))
             }
             Edit::Delete => {
                 let confirm = ui.button(RichText::new("确认删除").color(WARNING)).clicked();
@@ -432,7 +577,7 @@ mod tests {
         }
 
         // Hit the actual painted labels so a clipped or off-screen control fails the test.
-        fn click(&mut self, label: &str) -> Option<Action> {
+        fn find_label(&mut self, label: &str) -> Pos2 {
             let (output, idle) = self.frame(vec![]);
             assert_eq!(idle, None);
             let pos = output.shapes.iter().find_map(|shape| {
@@ -441,11 +586,62 @@ mod tests {
                 (text.galley.text() == label && shape.clip_rect.contains(center)).then_some(center)
             }).unwrap_or_else(|| panic!("missing visible control: {label}"));
             assert!(Rect::from_min_size(Pos2::ZERO, self.size).contains(pos));
+            pos
+        }
+
+        fn click(&mut self, label: &str) -> Option<Action> {
+            let pos = self.find_label(label);
             let button = |pressed| Event::PointerButton {
                 pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
             };
             assert_eq!(self.frame(vec![Event::PointerMoved(pos), button(true)]).1, None);
             self.frame(vec![button(false)]).1
+        }
+
+        fn double_click(&mut self, label: &str) -> Option<Action> {
+            let pos = self.find_label(label);
+            let button = |pressed| Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            };
+            assert_eq!(self.frame(vec![Event::PointerMoved(pos), button(true)]).1, None);
+            assert_eq!(self.frame(vec![button(false)]).1, None);
+            assert_eq!(self.frame(vec![button(true)]).1, None);
+            self.frame(vec![button(false)]).1
+        }
+
+        fn right_click_prefix(&mut self, prefix: &str) -> egui::FullOutput {
+            let (output, idle) = self.frame(vec![]);
+            assert_eq!(idle, None);
+            let pos = output.shapes.iter().find_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else { return None };
+                let center = text.pos + text.galley.size() * 0.5;
+                (text.galley.text().starts_with(prefix) && shape.clip_rect.contains(center))
+                    .then_some(center)
+            }).unwrap_or_else(|| panic!("missing visible control with prefix: {prefix}"));
+            assert!(Rect::from_min_size(Pos2::ZERO, self.size).contains(pos));
+            let button = |pressed| Event::PointerButton {
+                pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default(),
+            };
+            assert_eq!(self.frame(vec![Event::PointerMoved(pos), button(true)]).1, None);
+            let (output, action) = self.frame(vec![button(false)]);
+            assert_eq!(action, None);
+            output
+        }
+
+        fn advance_idle_frames(&mut self, count: usize) {
+            for _ in 0..count {
+                assert_eq!(self.frame(vec![]).1, None);
+            }
+        }
+
+        fn press_key(&mut self, key: egui::Key) -> Option<Action> {
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]).1
         }
     }
 
@@ -465,12 +661,134 @@ mod tests {
             assert_eq!(window.click("开机"), None);
             window.page.search = "SLOT-23".into();
             assert_eq!(window.click("开机"), Some(Action::Open("23".into())));
-            assert_eq!(window.click("继续上次"), None);
+            assert_eq!(window.click("继续上次"), Some(Action::Open("0".into())));
             assert!(window.page.search.is_empty());
+            assert_eq!(window.page.selected.as_deref(), Some("0"));
             assert_eq!(window.click("开机"), Some(Action::Open("0".into())));
             assert_eq!(window.click("临时模式"), None);
             assert_eq!(window.click("开机"), Some(Action::Temporary));
         }
+    }
+
+    #[test]
+    fn double_clicking_a_save_row_opens_it() {
+        for size in [vec2(540., 360.), vec2(720., 600.)] {
+            let mut window = Window::new(size);
+            assert_eq!(window.click("使用存档"), None);
+            // Immediate double-click after switching tabs (within egui's 300ms click window).
+            assert_eq!(window.double_click("slot-1"), Some(Action::Open("1".into())));
+            assert_eq!(window.page.selected.as_deref(), Some("1"));
+            // Wait past egui's 300ms window and verify normal (count == 2) double-click on both
+            // an already-selected row and another unselected row.
+            window.advance_idle_frames(24);
+            assert_eq!(window.double_click("slot-1"), Some(Action::Open("1".into())));
+            window.advance_idle_frames(24);
+            assert_eq!(window.double_click("slot-2"), Some(Action::Open("2".into())));
+            assert_eq!(window.page.selected.as_deref(), Some("2"));
+        }
+    }
+
+    #[test]
+    fn directory_button_copies_on_right_click_and_expires_feedback() {
+        for size in [vec2(540., 360.), vec2(720., 600.)] {
+            let mut window = Window::new(size);
+            assert_eq!(window.click("使用存档"), None);
+            let output = window.right_click_prefix("目录\\存档");
+            assert!(window.page.copied_until.is_some());
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(delay <= Duration::from_millis(1500));
+            let (output, idle) = window.frame(vec![]);
+            assert_eq!(idle, None);
+            assert!(output.shapes.iter().any(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else { return false };
+                text.galley.text() == "已复制存档路径"
+                    && shape.clip_rect.contains(text.pos + text.galley.size() * 0.5)
+            }));
+            // Simulate feedback expiry and ensure the button restores the directory preview.
+            window.page.copied_until = Some(Instant::now() - Duration::from_millis(1));
+            let (output, idle) = window.frame(vec![]);
+            assert_eq!(idle, None);
+            assert!(window.page.copied_until.is_none());
+            assert!(output.shapes.iter().any(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else { return false };
+                text.galley.text().starts_with("目录\\存档")
+                    && shape.clip_rect.contains(text.pos + text.galley.size() * 0.5)
+            }));
+        }
+    }
+
+    #[test]
+    fn search_clear_button_resets_query_and_restores_list() {
+        for size in [vec2(540., 360.), vec2(720., 600.)] {
+            let mut window = Window::new(size);
+            assert_eq!(window.click("使用存档"), None);
+            window.page.search = "slot-23".into();
+            assert_eq!(window.click("×"), None);
+            assert!(window.page.search.is_empty());
+            assert_eq!(window.click("slot-1"), None);
+        }
+    }
+
+    #[test]
+    fn rename_supports_enter_escape_and_auto_focus() {
+        let mut window = Window::new(vec2(540., 360.));
+        window.entries.truncate(1);
+        assert_eq!(window.click("使用存档"), None);
+        assert_eq!(window.click("重命名"), None);
+        assert!(window.page.focus_rename);
+        // Unchanged name ignores Enter while consuming the initial focus request.
+        assert_eq!(window.press_key(egui::Key::Enter), None);
+        assert!(!window.page.focus_rename);
+        assert!(matches!(window.page.edit, Some(Edit::Rename(_))));
+        assert_eq!(window.press_key(egui::Key::Escape), None);
+        assert!(window.page.edit.is_none());
+        assert_eq!(window.click("重命名"), None);
+        let Some(Edit::Rename(draft)) = &mut window.page.edit else { panic!() };
+        *draft = "  新名称  ".into();
+        assert_eq!(
+            window.press_key(egui::Key::Enter),
+            Some(Action::Rename("0".into(), "新名称".into()))
+        );
+        assert!(window.page.edit.is_none());
+    }
+
+    #[test]
+    fn delete_can_be_cancelled_with_escape() {
+        let mut window = Window::new(vec2(540., 360.));
+        window.entries.truncate(1);
+        assert_eq!(window.click("使用存档"), None);
+        assert_eq!(window.click("删除"), None);
+        assert!(matches!(window.page.edit, Some(Edit::Delete)));
+        assert_eq!(window.press_key(egui::Key::Escape), None);
+        assert!(window.page.edit.is_none());
+        assert_eq!(window.click("开机"), Some(Action::Open("0".into())));
+    }
+
+    #[test]
+    fn reset_keeping_mode_preserves_persistent_and_clears_transient_state() {
+        let mut page = Startup::new();
+        assert!(!page.using_saves());
+        page.search = "abc".into();
+        page.reset_keeping_mode();
+        assert!(!page.using_saves());
+        assert!(page.search.is_empty());
+
+        page.start_new_save();
+        page.selected = Some("1".into());
+        page.new_name = "draft".into();
+        page.search = "slot".into();
+        page.edit = Some(Edit::Delete);
+        page.focus_rename = true;
+        page.copied_until = Some(Instant::now() + Duration::from_secs(1));
+        page.reset_keeping_mode();
+        assert!(page.using_saves());
+        assert!(!page.creating);
+        assert!(page.selected.is_none());
+        assert!(page.new_name.is_empty());
+        assert!(page.search.is_empty());
+        assert!(page.edit.is_none());
+        assert!(!page.focus_rename);
+        assert!(page.copied_until.is_none());
     }
 
     #[test]

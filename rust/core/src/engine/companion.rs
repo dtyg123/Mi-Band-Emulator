@@ -237,10 +237,6 @@ fn word(ram: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(ram[offset..offset + 4].try_into().unwrap())
 }
 
-fn step_goal(ram: &[u8]) -> u16 {
-    u16::from_le_bytes(ram[STEP_GOAL..STEP_GOAL + 2].try_into().unwrap())
-}
-
 fn vigor(s: &EngineState, steps: u32) -> [u8; 24] {
     let spec = realtime_spec(s.custom_time);
     let secs = i64::from_le_bytes(spec[..8].try_into().unwrap());
@@ -332,11 +328,12 @@ pub(super) fn dispatch(s: &mut EngineState) -> bool {
     if s.companion.find_until.is_some_and(|until| Instant::now() >= until) {
         s.companion.find_requested = false;
     }
-    if !s.companion.find_requested && s.companion.find_until.is_some() {
-        if s.write_bytes(FIND_DATA, &find_message(false)) {
-            s.companion.find_until = None;
-            return call(s, FIND_HANDLER, FIND_DATA, 0);
-        }
+    if !s.companion.find_requested
+        && s.companion.find_until.is_some()
+        && s.write_bytes(FIND_DATA, &find_message(false))
+    {
+        s.companion.find_until = None;
+        return call(s, FIND_HANDLER, FIND_DATA, 0);
     }
     if s.companion.link_dirty {
         if word(&s.ram, SYSTEM_STATE) == 0 { return false; }
@@ -356,7 +353,7 @@ pub(super) fn dispatch(s: &mut EngineState) -> bool {
     }
     if s.companion.steps_dirty || s.companion.goal_dirty {
         if s.companion.goal_dirty {
-            let goal = *s.companion.original_goal.get_or_insert_with(|| step_goal(&s.ram));
+            let goal = *s.companion.original_goal.get_or_insert_with(|| half(&s.ram, STEP_GOAL));
             let goal = s.companion.goal.unwrap_or(goal);
             s.ram[STEP_GOAL..STEP_GOAL + 2].copy_from_slice(&goal.to_le_bytes());
             s.ram[WATCHFACE_GOAL..WATCHFACE_GOAL + 2].copy_from_slice(&goal.to_le_bytes());
@@ -388,7 +385,7 @@ pub(super) fn dispatch(s: &mut EngineState) -> bool {
         if s.companion.original_steps.is_some_and(|v| v == word(&s.ram, STEP_COUNT)) {
             s.companion.original_steps = None;
         }
-        if s.companion.original_goal.is_some_and(|v| v == step_goal(&s.ram)) {
+        if s.companion.original_goal.is_some_and(|v| v == half(&s.ram, STEP_GOAL)) {
             s.companion.original_goal = None;
         }
     }
@@ -465,9 +462,11 @@ mod tests {
 
     #[test]
     fn firmware_events_encode_both_connections_and_find_modes() {
-        assert!(INSTANCE + 4 <= STEP_DATA);
-        assert!(STEP_DATA + 24 <= FIND_DATA);
-        assert!(FIND_DATA + 52 <= BATTERY_MESSAGE);
+        const {
+            assert!(INSTANCE + 4 <= STEP_DATA);
+            assert!(STEP_DATA + 24 <= FIND_DATA);
+            assert!(FIND_DATA + 52 <= BATTERY_MESSAGE);
+        }
         assert_eq!(connection_event(true)[4], 3);
         assert_eq!(connection_event(false)[4], 0);
         let start = find_message(true);

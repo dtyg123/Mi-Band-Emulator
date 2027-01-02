@@ -6,7 +6,8 @@
 | --- | --- | --- |
 | Rust 依赖 | 窗口、字体渲染、镜像读取、压缩、JNI 等 | 确切版本及校验值见 [Cargo.lock](rust/Cargo.lock)。各 crate 的许可证见其清单和所附许可文件。 |
 | rfd | Linux 和 macOS 的原生文件选择器 | MIT · 依赖许可证见 [Cargo.lock](rust/Cargo.lock) |
-| getrandom、tempfile | 随机共享名、上传暂存 | MIT 或 Apache-2.0 |
+| getrandom、tempfile | 随机共享名、上传暂存、设备目录与固件校验 | MIT 或 Apache-2.0 |
+| serde、serde_json | 读写启动器设备列表 | MIT 或 Apache-2.0 |
 | Android 构建依赖 | Android Gradle 插件、Kotlin 和协程 | 见 [工程配置](rust/android/build.gradle.kts) 和 [应用配置](rust/android/app/build.gradle.kts)，包括 [kotlinx.coroutines](https://github.com/Kotlin/kotlinx.coroutines)（Apache-2.0）。 |
 
 F12 所用 MIT 组件的版权声明（许可正文见 [LICENSE](LICENSE)）：

@@ -40,19 +40,19 @@ impl Engine {
         old.bt.fill(0);
         old.psram.fill(0);
         old.ram.fill(0);
-        let mut next = EngineState::new(
-            self.cpu.ops(),
-            std::mem::take(&mut old.nor),
-            std::mem::take(&mut old.bt),
-            std::mem::take(&mut old.psram),
-            std::mem::take(&mut old.ram),
-            std::mem::replace(&mut old.nand_image, NandSource::from_bytes(Vec::new())),
-            std::mem::take(&mut old.data_pages),
-            std::mem::take(&mut old.font_path),
-            old.log_path.take(),
-            old.emit_enabled,
-            old.firmware.clone(),
-        );
+        let mut next = EngineState::new(EngineInit {
+            ops: self.cpu.ops(),
+            nor: std::mem::take(&mut old.nor),
+            bt: std::mem::take(&mut old.bt),
+            psram: std::mem::take(&mut old.psram),
+            ram: std::mem::take(&mut old.ram),
+            nand_image: std::mem::replace(&mut old.nand_image, NandSource::from_bytes(Vec::new())),
+            data_pages: std::mem::take(&mut old.data_pages),
+            font_path: std::mem::take(&mut old.font_path),
+            log_path: old.log_path.take(),
+            emit_enabled: old.emit_enabled,
+            firmware: old.firmware.clone(),
+        });
         next.battery_custom_percent = old.battery_custom_percent;
         next.battery_charging = old.battery_charging;
         next.battery_charge_started = old.battery_charge_started;

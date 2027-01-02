@@ -1,5 +1,7 @@
 //! NuttX files. All operations run in the guest's UI thread,
 //! serialized with package installation. No guest path becomes a host path.
+pub mod bridge;
+
 use super::{
     install::{self, BASE, CHUNK, CHUNK_LEN}, Board,
     reg, Engine, EngineState,
@@ -63,16 +65,26 @@ const DIRENT: usize = 98; // d_type, d_name[97]
 pub const USER: &str = "/data/user";
 const INTERRUPTED: &str = "文件操作已被关机或重启中断";
 
-/// The desktop opens the selected host file. Never derive a host path from the guest.
+#[derive(Clone, Debug)]
+enum UploadSource {
+    File(Arc<File>),
+    Bytes(Arc<[u8]>),
+}
+
+/// The host supplies file bytes or an open host file. Never derive a host path from the guest.
 #[derive(Clone, Debug)]
 pub struct Upload {
-    file: Arc<File>,
+    source: UploadSource,
     size: u64,
 }
 
 impl PartialEq for Upload {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.file, &other.file)
+        match (&self.source, &other.source) {
+            (UploadSource::File(a), UploadSource::File(b)) => Arc::ptr_eq(a, b),
+            (UploadSource::Bytes(a), UploadSource::Bytes(b)) => a == b,
+            _ => false,
+        }
     }
 }
 impl Eq for Upload {}
@@ -83,7 +95,13 @@ impl Upload {
         if !meta.is_file() {
             return Err("请选择普通文件".into());
         }
-        Ok(Self { file: Arc::new(file), size: meta.len() })
+        Ok(Self { source: UploadSource::File(Arc::new(file)), size: meta.len() })
+    }
+
+    pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+        let bytes = bytes.into();
+        let size = bytes.len() as u64;
+        Self { source: UploadSource::Bytes(bytes), size }
     }
 
     pub fn size(&self) -> u64 {
@@ -91,10 +109,21 @@ impl Upload {
     }
 
     fn read_chunk(&self, pos: u64, buf: &mut [u8]) -> Result<(), String> {
-        let mut file = &*self.file;
-        file.seek(SeekFrom::Start(pos))
-            .and_then(|_| file.read_exact(buf))
-            .map_err(|e| format!("读取电脑文件失败：{e}"))
+        match &self.source {
+            UploadSource::File(file) => {
+                let mut file = &**file;
+                file.seek(SeekFrom::Start(pos))
+                    .and_then(|_| file.read_exact(buf))
+                    .map_err(|e| format!("读取电脑文件失败：{e}"))
+            }
+            UploadSource::Bytes(bytes) => {
+                let start = usize::try_from(pos).map_err(|_| "文件偏移超出范围".to_string())?;
+                let end = start.checked_add(buf.len()).ok_or("文件偏移超出范围")?;
+                let slice = bytes.get(start..end).ok_or("读取上传数据失败")?;
+                buf.copy_from_slice(slice);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -406,9 +435,19 @@ impl Job {
                 }
                 Request::Upload { source, .. } => {
                     let n = (source.size - self.offset).min(CHUNK_LEN as u64) as usize;
-                    let mut buf = vec![0; n];
-                    source.read_chunk(self.offset, &mut buf)?;
-                    put(CHUNK, &buf)?;
+                    match &source.source {
+                        UploadSource::Bytes(bytes) => {
+                            let start = usize::try_from(self.offset).map_err(|_| "文件偏移超出范围".to_string())?;
+                            let end = start.checked_add(n).ok_or("文件偏移超出范围")?;
+                            let slice = bytes.get(start..end).ok_or("读取上传数据失败")?;
+                            put(CHUNK, slice)?;
+                        }
+                        UploadSource::File(_) => {
+                            let mut buf = vec![0; n];
+                            source.read_chunk(self.offset, &mut buf)?;
+                            put(CHUNK, &buf)?;
+                        }
+                    }
                     (fs.write, [self.fd, CHUNK, n as u64])
                 }
                 Request::List(_) => (fs.read, [self.fd, CHUNK, DIRENT as u64]),
@@ -485,7 +524,7 @@ impl Job {
             if n != DIRENT {
                 return Err("手环返回了不完整的目录项".into());
             }
-            let raw = s.read_bytes(CHUNK, DIRENT).ok_or("读取目录项失败")?;
+            let raw = s.read_array::<DIRENT>(CHUNK).ok_or("读取目录项失败")?;
             let end = raw[1..].iter().position(|&c| c == 0).ok_or("目录项过长")?;
             let name = std::str::from_utf8(&raw[1..1 + end]).map_err(|_| "目录含非 UTF-8 文件名")?;
             if !matches!(name, "." | ".." | "") {
@@ -493,8 +532,13 @@ impl Job {
                 self.entries.push(Entry { name: name.into(), directory: raw[0] == 4 });
             }
         } else {
+            let start = self.bytes.len();
             self.bytes.try_reserve(n).map_err(|_| "电脑内存不足，无法继续读取文件")?;
-            self.bytes.extend(s.read_bytes(CHUNK, n).ok_or("读取手环数据失败")?);
+            self.bytes.resize(start + n, 0);
+            if s.ops.mem_read(CHUNK, &mut self.bytes[start..]).is_err() {
+                self.bytes.truncate(start);
+                return Err("读取手环数据失败".into());
+            }
         }
         Ok(())
     }
@@ -509,7 +553,7 @@ impl Job {
                 return Ok(Some(Reply::Missing));
             }
             Phase::Check if matches!(self.request, Request::Stat { .. }) && rc == 0 => {
-                let stat = s.read_bytes(CHUNK, 64).ok_or("无法读取文件属性")?;
+                let stat = s.read_array::<64>(CHUNK).ok_or("无法读取文件属性")?;
                 let kind = u32::from_le_bytes(stat[8..12].try_into().unwrap()) & 0xf000;
                 // The two NuttX ABIs place st_size and st_mtim.tv_sec eight bytes apart.
                 let offset = match s.firmware.profile.board { Board::N67 => 24, Board::P67 => 32 };
@@ -582,8 +626,7 @@ impl Job {
     }
 
     fn os_error(&self, s: &EngineState, op: &str) -> String {
-        let code =
-            s.read_bytes(self.errno, 4).map(|v| u32::from_le_bytes(v.try_into().unwrap())).unwrap_or(0);
+        let code = s.read_array::<4>(self.errno).map(u32::from_le_bytes).unwrap_or(0);
         let reason = match code {
             1 | 13 => "权限不足",
             2 => "路径不存在",
@@ -607,8 +650,8 @@ impl Job {
 }
 
 fn file_kind(s: &EngineState) -> Result<u32, String> {
-    let mode = s.read_bytes(CHUNK + 8, 4).ok_or("无法读取文件属性")?;
-    Ok(u32::from_le_bytes(mode.try_into().unwrap()) & 0xf000)
+    let mode = s.read_array::<4>(CHUNK + 8).ok_or("无法读取文件属性")?;
+    Ok(u32::from_le_bytes(mode) & 0xf000)
 }
 
 fn check_absent(rc: i32) -> Result<(), String> {

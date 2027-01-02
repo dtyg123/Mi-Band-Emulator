@@ -52,7 +52,8 @@ fn extract_checked(firmware: &Path, guest_dir: &Path, reference: Option<&Path>) 
     }
     file.rewind().map_err(|e| e.to_string())?;
     let limit = if reference.is_some() { 128 * 1024 * 1024 } else { BASE_BYTES };
-    let mut data = Vec::new();
+    let cap = file.metadata().ok().map_or(0, |m| m.len().min(limit) as usize);
+    let mut data = Vec::with_capacity(cap);
     file.take(limit + 1).read_to_end(&mut data).map_err(|e| format!("读取系统包失败：{e}"))?;
     if data.len() as u64 == BASE_BYTES && format!("{:x}", Md5::digest(&data)) == EXPECTED_MD5 {
         return unpack(&data, guest_dir, false);
@@ -66,6 +67,7 @@ fn extract_checked(firmware: &Path, guest_dir: &Path, reference: Option<&Path>) 
     if data.len() as u64 > limit { return Err("系统文件超过 128 MiB".into()); }
     // An alternate package may provide only system resources and the AP, never user data.
     unpack(&data, guest_dir, true)?;
+    drop(data);
     let read_ap = |dir: &Path| fs::read(dir.join("data/ota/app/vela_ap.bin"))
         .map_err(|e| format!("无法读取系统包中的 AP：{e}"));
     let ap = read_ap(guest_dir)?;
@@ -153,12 +155,12 @@ pub fn unpack(data: &[u8], guest_dir: &Path, imported: bool) -> Result<(), Strin
                 archive.len()
             ));
         }
-        let mut raw = Vec::new();
-        {
+        let raw = {
             let entry = archive
                 .by_index(0)
                 .map_err(|e| format!("read ZIP entry for {}: {e}", target.display()))?;
             let limit = (256 * 1024 * 1024 - total).min(64 * 1024 * 1024) as u64;
+            let mut raw = Vec::with_capacity(entry.size().min(limit) as usize);
             entry
                 .take(limit + 1)
                 .read_to_end(&mut raw)
@@ -166,7 +168,8 @@ pub fn unpack(data: &[u8], guest_dir: &Path, imported: bool) -> Result<(), Strin
             if raw.len() as u64 > limit {
                 return Err("系统包解压大小超出限制".into());
             }
-        }
+            raw
+        };
 
         let mut hasher = Hasher::new();
         hasher.update(&raw);

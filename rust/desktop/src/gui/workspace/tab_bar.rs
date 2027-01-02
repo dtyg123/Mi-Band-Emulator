@@ -11,6 +11,36 @@ const ARROW: f32 = 24.;
 const ACTIVE: Color32 = Color32::from_rgb(39, 50, 65);
 const TEXT: Color32 = Color32::from_rgb(202, 211, 223);
 
+fn short_model(name: &str) -> &str {
+    name.strip_prefix("小米手环 ")
+        .or_else(|| name.strip_prefix("小米手环"))
+        .map(str::trim_start)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name)
+}
+
+fn dot_status(
+    failure: bool,
+    closing: bool,
+    pending: bool,
+    in_session: bool,
+    off: bool,
+) -> (Color32, &'static str) {
+    if failure {
+        (Color32::LIGHT_RED, "异常停止")
+    } else if closing {
+        (Color32::from_rgb(247, 190, 97), "正在保存并关闭")
+    } else if pending {
+        (Color32::from_rgb(247, 190, 97), "正在开机")
+    } else if in_session && !off {
+        (Color32::from_rgb(74, 210, 163), "运行中")
+    } else if in_session {
+        (Color32::from_rgb(142, 158, 178), "已关机")
+    } else {
+        (Color32::from_rgb(142, 158, 178), "启动器待机")
+    }
+}
+
 /// Cached text and colours for one tab slot, indexed like `tabs`. Rebuilt only
 /// when the tab's visible state changes, so painting a frame copies strings
 /// instead of formatting them and never locks the frame.
@@ -19,7 +49,9 @@ struct TabCache {
     valid: bool,
     id: u64,
     code: &'static str,
+    model: &'static str,
     version: String,
+    device: Option<String>,
     name: Option<String>,
     failure: bool,
     closing: bool,
@@ -28,13 +60,25 @@ struct TabCache {
     off: bool,
     /// "手环 1 · 运动"
     state: String,
-    /// "N67CN 3.1.175 · 手环 1 · 运动"
-    label: String,
-    /// "N67CN 3.1.175"
+    /// "运动" / "临时" / "启动器" / "已关机"
+    summary: String,
+    /// Multi-line hover tooltip with model, firmware and dot status meaning.
+    tooltip: String,
+    /// "9 Pro 3.1.175"
     title: String,
-    /// "N67CN #1"
+    /// "9 Pro #1" or custom device name
     short_title: String,
     dot: Color32,
+    /// Cached shaped galleys for the two tab lines, rebuilt only on text/width/selection/DPI change.
+    layout: Option<TabLayout>,
+}
+
+struct TabLayout {
+    width_bits: u32,
+    dpi_bits: u32,
+    selected: bool,
+    top: Arc<egui::Galley>,
+    bottom: Arc<egui::Galley>,
 }
 
 impl TabCache {
@@ -45,12 +89,15 @@ impl TabCache {
         let in_session = tab.app.in_session;
         let id = tab.app.hub.id;
         let name = tab.app.save_name.as_deref();
+        let device = tab.project.device.as_ref().map(|d| d.name.as_str());
         let fw = &tab.project.firmware;
         let off = tab.app.hub.power_off();
         if self.valid
             && self.id == id
             && self.code == fw.profile.code
+            && self.model == fw.profile.name
             && self.version == fw.version
+            && self.device.as_deref() == device
             && self.name.as_deref() == name
             && self.failure == failure
             && self.closing == closing
@@ -63,32 +110,80 @@ impl TabCache {
         self.valid = true;
         self.id = id;
         self.code = fw.profile.code;
+        self.model = fw.profile.name;
         self.version.clear();
         self.version.push_str(&fw.version);
         self.name = name.map(str::to_owned);
+        self.device = device.map(str::to_owned);
         self.failure = failure;
         self.closing = closing;
         self.pending = pending;
         self.in_session = in_session;
         self.off = off;
         let summary = state_text(failure, closing, pending, in_session, off, name);
+        let short = short_model(fw.profile.name);
+        let (dot, dot_desc) = dot_status(failure, closing, pending, in_session, off);
+        self.summary.clear();
+        self.summary.push_str(summary);
         self.state.clear();
-        let _ = write!(self.state, "手环 {id} · {summary}");
-        self.title.clear();
-        let _ = write!(self.title, "{} {}", fw.profile.code, fw.version);
-        self.short_title.clear();
-        let _ = write!(self.short_title, "{} #{id}", fw.profile.code);
-        self.label.clear();
-        let _ = write!(self.label, "{} {} · {}", fw.profile.code, fw.version, self.state);
-        self.dot = if failure {
-            Color32::LIGHT_RED
-        } else if pending || closing {
-            Color32::from_rgb(247, 190, 97)
-        } else if in_session && !off {
-            Color32::from_rgb(74, 210, 163)
+        if let Some(device) = device {
+            let _ = write!(self.state, "{device} · {summary}");
         } else {
-            Color32::from_rgb(142, 158, 178)
+            let _ = write!(self.state, "手环 {id} · {summary}");
+        }
+        self.title.clear();
+        let _ = write!(self.title, "{short} {}", fw.version);
+        self.short_title.clear();
+        if let Some(device) = device {
+            self.short_title.push_str(device);
+        } else {
+            let _ = write!(self.short_title, "{short} #{id}");
+        }
+        self.tooltip.clear();
+        let _ = write!(
+            self.tooltip,
+            "{} ({} {})\n{} · 状态：{}",
+            fw.profile.name, fw.profile.code, fw.version, self.state, dot_desc
+        );
+        self.dot = dot;
+        self.layout = None;
+    }
+
+    fn galleys(&mut self, ui: &Ui, width: f32, selected: bool) -> (Arc<egui::Galley>, Arc<egui::Galley>) {
+        let width_bits = width.to_bits();
+        let dpi_bits = ui.pixels_per_point().to_bits();
+        if let Some(layout) = &self.layout {
+            if layout.width_bits == width_bits
+                && layout.dpi_bits == dpi_bits
+                && layout.selected == selected
+            {
+                return (Arc::clone(&layout.top), Arc::clone(&layout.bottom));
+            }
+        }
+        let color = if selected { Color32::WHITE } else { TEXT };
+        let p = ui.painter();
+        let shape = |label: &str, size, tint| {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                label.to_owned(),
+                FontId::proportional(size),
+                tint,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+            p.layout_job(job)
         };
+        let (top, bottom) = if width < 102. {
+            (shape(&self.short_title, 11., color), shape(&self.summary, 11., TEXT))
+        } else {
+            (shape(&self.title, 13., color), shape(&self.state, 11., TEXT))
+        };
+        self.layout = Some(TabLayout {
+            width_bits,
+            dpi_bits,
+            selected,
+            top: Arc::clone(&top),
+            bottom: Arc::clone(&bottom),
+        });
+        (top, bottom)
     }
 }
 
@@ -187,7 +282,7 @@ impl TabBar {
         let mut floating = None;
         for i in self.first..self.first + self.visible {
             let tab = &tabs[i];
-            let cache = &self.caches[i];
+            let cache = &mut self.caches[i];
             let id = bar.scope_id().with(("device", tab.app.hub.id));
             let x = start + (i - self.first) as f32 * stride;
             let r = Rect::from_min_size(pos2(x, rect.top() + 5.), vec2(width, BAR - 5.));
@@ -245,17 +340,17 @@ impl TabBar {
                 floating = Some((i, r.translate(vec2(drag_x - x, -2.))));
             } else {
                 paint(&bar, cache, r, i == active, hovered, close.hovered() && enabled);
-                response.on_hover_text(cache.label.as_str());
+                response.on_hover_text(cache.tooltip.as_str());
                 close.on_hover_text(if !enabled { "请等待手环完成当前操作" }
                     else if i == active { "关闭手环  Ctrl+W" } else { "关闭手环" });
             }
         }
-        if let Some((i, r)) = floating { paint(&bar, &self.caches[i], r, true, true, false); }
+        if let Some((i, r)) = floating { paint(&bar, &mut self.caches[i], r, true, true, false); }
         action
     }
 }
 
-fn paint(ui: &Ui, tab: &TabCache, rect: Rect, selected: bool, hovered: bool, close_hovered: bool) {
+fn paint(ui: &Ui, tab: &mut TabCache, rect: Rect, selected: bool, hovered: bool, close_hovered: bool) {
     let p = ui.painter();
     let y = rect.center().y - 1.;
     if selected {
@@ -269,19 +364,9 @@ fn paint(ui: &Ui, tab: &TabCache, rect: Rect, selected: bool, hovered: bool, clo
     p.circle_filled(pos2(rect.left() + 13., y), 3.5, tab.dot);
     let color = if selected { Color32::WHITE } else { TEXT };
     let width = (rect.width() - 50.).max(0.);
-    let line = |label: String, size, center, tint| {
-        let mut job = egui::text::LayoutJob::simple_singleline(label, FontId::proportional(size), tint);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
-        let text = p.layout_job(job);
-        p.galley(pos2(rect.left() + 21., center - text.size().y / 2.), text, tint);
-    };
-    if width < 102. {
-        line(tab.short_title.clone(), 11., y - 8., color);
-        line(tab.version.clone(), 11., y + 8., TEXT);
-    } else {
-        line(tab.title.clone(), 13., y - 8., color);
-        line(tab.state.clone(), 11., y + 8., TEXT);
-    }
+    let (top, bottom) = tab.galleys(ui, width, selected);
+    p.galley(pos2(rect.left() + 21., (y - 8.) - top.size().y / 2.), top, color);
+    p.galley(pos2(rect.left() + 21., (y + 8.) - bottom.size().y / 2.), bottom, TEXT);
     let c = pos2(rect.right() - 16., y);
     if close_hovered { p.circle_filled(c, 10., Color32::from_white_alpha(35)); }
     let stroke = Stroke::new(1.5, if tab.pending || tab.closing { Color32::DARK_GRAY } else { color });
@@ -338,5 +423,125 @@ mod tests {
         assert_eq!((strip.first, strip.visible), (5, 4));
         strip.fit(504., 4, 3);
         assert_eq!((strip.first, strip.visible), (0, 4));
+    }
+
+    #[test]
+    fn short_model_strips_xiaomi_prefix() {
+        assert_eq!(short_model("小米手环 9 Pro"), "9 Pro");
+        assert_eq!(short_model("小米手环 10 Pro"), "10 Pro");
+        assert_eq!(short_model("小米手环9"), "9");
+        assert_eq!(short_model("小米手环"), "小米手环");
+        assert_eq!(short_model("Custom Band"), "Custom Band");
+    }
+
+    #[test]
+    fn tab_cache_builds_friendly_wide_narrow_and_tooltip_labels() {
+        let (mut ws, _rx) = crate::gui::workspace::tests::boards();
+        let tab = &mut ws.tabs[0];
+        tab.app.save_name = Some("运动".into());
+
+        let mut cache = TabCache::default();
+        cache.update(tab);
+        assert_eq!(cache.title, "9 Pro 3.1.175");
+        assert_eq!(cache.state, "手环 1 · 运动");
+        assert_eq!(cache.short_title, "9 Pro #1");
+        assert_eq!(cache.summary, "运动");
+        assert_eq!(
+            cache.tooltip,
+            "小米手环 9 Pro (N67CN 3.1.175)\n手环 1 · 运动 · 状态：运行中"
+        );
+        assert_eq!(cache.dot, Color32::from_rgb(74, 210, 163));
+
+        // Custom device name replaces the narrow-tab "#id" prefix too.
+        tab.project.device = Some(
+            serde_json::from_value(serde_json::json!({
+                "id": "d1",
+                "name": "主力手环",
+                "model": "N67CN",
+                "version": "3.1.175",
+                "fingerprint": [0, 0],
+                "zip": false
+            }))
+            .unwrap(),
+        );
+        tab.failure = Some("boom".into());
+        cache.update(tab);
+        assert_eq!(cache.short_title, "主力手环");
+        assert_eq!(cache.summary, "已停止");
+        assert_eq!(cache.state, "主力手环 · 已停止");
+        assert!(cache.tooltip.contains("状态：异常停止"));
+        assert_eq!(cache.dot, Color32::LIGHT_RED);
+    }
+
+    #[test]
+    fn narrow_tab_paints_short_title_and_summary_instead_of_version() {
+        let (mut ws, _rx) = crate::gui::workspace::tests::boards();
+        ws.tabs[0].app.save_name = Some("运动".into());
+        let mut cache = TabCache::default();
+        cache.update(&ws.tabs[0]);
+        let ctx = crate::gui::workspace::tests::context();
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(120., BAR - 5.));
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint(ui, &mut cache, rect, true, false, false);
+        });
+        let texts: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "9 Pro #1"));
+        assert!(texts.iter().any(|t| t == "运动"));
+        assert!(!texts.iter().any(|t| t == "3.1.175"));
+    }
+
+    #[test]
+    fn wide_tab_paints_model_version_and_state() {
+        let (mut ws, _rx) = crate::gui::workspace::tests::boards();
+        ws.tabs[0].app.save_name = Some("运动".into());
+        let mut cache = TabCache::default();
+        cache.update(&ws.tabs[0]);
+        let ctx = crate::gui::workspace::tests::context();
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(MAX_WIDTH, BAR - 5.));
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint(ui, &mut cache, rect, true, false, false);
+        });
+        let texts: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "9 Pro 3.1.175"));
+        assert!(texts.iter().any(|t| t == "手环 1 · 运动"));
+    }
+
+    #[test]
+    fn dot_status_covers_all_lifecycle_states() {
+        assert_eq!(dot_status(true, false, false, true, false), (Color32::LIGHT_RED, "异常停止"));
+        assert_eq!(
+            dot_status(false, true, false, true, false),
+            (Color32::from_rgb(247, 190, 97), "正在保存并关闭")
+        );
+        assert_eq!(
+            dot_status(false, false, true, false, false),
+            (Color32::from_rgb(247, 190, 97), "正在开机")
+        );
+        assert_eq!(
+            dot_status(false, false, false, true, false),
+            (Color32::from_rgb(74, 210, 163), "运行中")
+        );
+        assert_eq!(
+            dot_status(false, false, false, true, true),
+            (Color32::from_rgb(142, 158, 178), "已关机")
+        );
+        assert_eq!(
+            dot_status(false, false, false, false, false),
+            (Color32::from_rgb(142, 158, 178), "启动器待机")
+        );
     }
 }

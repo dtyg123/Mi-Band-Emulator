@@ -9,6 +9,7 @@ macro_rules! eprintln {
     ($($arg:tt)*) => { n67_core::diagnostics::write(true, format_args!($($arg)*)) };
 }
 
+mod catalog;
 mod companion;
 mod files;
 mod gui;
@@ -31,6 +32,7 @@ use logs::LogBuffer;
 
 #[derive(Clone)]
 struct Project {
+    device: Option<catalog::Device>,
     root: PathBuf,
     source: Option<PathBuf>,
     startup: PathBuf,
@@ -78,11 +80,34 @@ fn main() {
     let log = LogBuffer::default();
     let selected = argument.map(PathBuf::from).filter(|p| !p.is_dir());
     let mut source = selected.or_else(|| env::var_os("N67_AP").map(PathBuf::from));
+    let interactive = !["N67_BATCH", "N67_TEMPORARY", "N67_AUTOCLOSE_MS"].iter().any(|key| env::var_os(key).is_some());
+    if interactive && source.is_none() && !root.join("guest").exists() {
+        if let Err(error) = catalog::Store::launcher().and_then(|store| store.recover_guest(&root)) {
+            eprintln!("无法恢复基础系统：{error}");
+        }
+    }
+    if interactive && source.is_none() && !extract::has_system(&root.join("guest"))
+        && !["firmware.bin", "系统.bin"].iter().any(|name| root.join(name).is_file())
+    {
+        if let Some(font) = catalog::setup_font() {
+            if let Err(error) = gui::run_setup(root, font) {
+                startup_error(1, format!("无法打开启动器：{error}"));
+            }
+            return;
+        }
+    }
     let (project, image) = logged(&log, || {
         match ensure_guest(&root, &mut source) {
             Ok(true) => (),
             Ok(false) => std::process::exit(0),
             Err(err) => startup_error(1, format!("固件准备失败：{err}")),
+        }
+        if interactive && source.is_none() {
+            match catalog::Store::launcher().and_then(|store| store.restore(&root)) {
+                Ok(Some(loaded)) => return loaded,
+                Ok(None) => (),
+                Err(error) => eprintln!("无法恢复上次设备，已回到默认系统：{error}"),
+            }
         }
         Project::load(root, source, env::var_os("N67_SKIP_LAYOUT").is_some())
             .unwrap_or_else(|err| startup_error(2, format!("导入失败：{err}")))
@@ -97,14 +122,11 @@ fn main() {
 fn find_project_root() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
     let cwd = env::current_dir().ok()?;
-    let mut candidates = Vec::new();
-    candidates.extend(cwd.ancestors().map(Path::to_path_buf));
-    if let Some(parent) = exe.parent() {
-        candidates.extend(parent.ancestors().map(Path::to_path_buf));
-    }
-    candidates
-        .into_iter()
-        .find(|dir| dir.join("guest").is_dir() || dir.join("firmware.bin").is_file() || dir.join("系统.bin").is_file())
+    let launcher = exe.parent()?;
+    let has_base = |dir: &&Path| dir.join("guest").is_dir() || dir.join("firmware.bin").is_file() || dir.join("系统.bin").is_file();
+    launcher.ancestors().find(has_base)
+        .or_else(|| launcher.join("firmwares/devices.json").is_file().then_some(launcher))
+        .or_else(|| cwd.ancestors().find(has_base)).map(Path::to_path_buf)
 }
 
 fn ensure_guest(root: &Path, source: &mut Option<PathBuf>) -> Result<bool, String> {
@@ -120,7 +142,10 @@ fn ensure_guest(root: &Path, source: &mut Option<PathBuf>) -> Result<bool, Strin
         return Err("请选择小米手环 9 Pro 完整系统 .bin 或 10 Pro 原始升级 .zip".into());
     } else {
         let Some(file) = installer::pick_system()? else { return Ok(false) };
-        file
+        let store = catalog::Store::launcher()?;
+        let preview = store.preview(root, &file)?;
+        store.create(root, &preview, &preview.default_name())?;
+        return Ok(true);
     };
     extract::install_system(&file, &guest, None)?;
     Ok(true)
@@ -131,6 +156,7 @@ impl Project {
         let (image, files) = import::prepare(&root, source.as_deref(), skip_layout)?;
         println!("已识别固件：{}", image.firmware);
         let project = Self {
+            device: None,
             root, source,
             startup: image.system.join("image/startup"),
             firmware: image.firmware.clone(),
@@ -167,7 +193,7 @@ fn run_sessions(
         let log = BootLog::acquire(root);
         let mut engine = create_engine(root, initial.unwrap(), log.path())?;
         engine.boot()?;
-        return run_engine(hub, &events, engine, saves::Session::temporary());
+        return run_engine(hub, &events, engine, saves::Session::temporary(), false);
     };
     // The launcher owns the only sender. Closing it wakes this thread without
     // creating an engine, a NAND file, a boot log or a Bluetooth bridge.
@@ -195,9 +221,10 @@ fn run_sessions(
         // No input or feedback from a previous board belongs to this one.
         events.try_iter().for_each(drop);
         hub.reset_session();
+        let saved = started.name.is_some();
         println!("[save] 启动：{}", started.name.as_deref().unwrap_or("临时会话"));
         if !request.reply(Ok(started)) { break; }
-        run_engine(hub, &events, engine, session)?;
+        run_engine(hub, &events, engine, session, saved)?;
         if hub.should_close() { break; }
         // The old engine and its exclusive save lock have now been released.
         hub.return_to_launcher();
@@ -256,12 +283,74 @@ fn create_engine(root: &Path, image: import::Image, log_path: Option<PathBuf>) -
     })
 }
 
+struct SessionActivityGuard<'a>(&'a GuiHub);
+
+impl Drop for SessionActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_file_opening(false);
+        self.0.set_save_pending(false);
+    }
+}
+
+fn handle_return_to_launcher(hub: &GuiHub, finish: impl FnOnce() -> Result<(), String>) -> bool {
+    match finish() {
+        Ok(()) => {
+            hub.set_save_pending(false);
+            hub.set_file_opening(false);
+            true
+        }
+        Err(error) => {
+            hub.set_save_status(Err(error));
+            false
+        }
+    }
+}
+
+fn handle_save_now(
+    hub: &GuiHub,
+    saved: bool,
+    checkpoint: impl FnOnce() -> Option<Result<String, String>>,
+) {
+    if !saved {
+        hub.set_save_pending(false);
+        return;
+    }
+    let result = checkpoint().unwrap_or_else(|| Err("手环尚未就绪，请稍后再保存。".into()));
+    hub.set_save_status(result);
+}
+
+fn handle_open_files(hub: &GuiHub, running: bool, open: impl FnOnce() -> Result<(), String>) {
+    if !running {
+        hub.set_file_opening(false);
+        return;
+    }
+    if let Err(error) = open() {
+        hub.set_file_opening(false);
+        hub.file_error(error);
+    }
+}
+
+fn apply_file_poll(hub: &GuiHub, outcome: files::PollOutcome) {
+    if let Some(result) = outcome.open_done {
+        hub.set_file_opening(false);
+        if let Err(error) = result {
+            hub.file_error(error);
+        }
+    }
+    if let Some(error) = outcome.error {
+        hub.set_file_opening(false);
+        hub.file_error(error);
+    }
+}
+
 fn run_engine(
     hub: &GuiHub,
     events: &Receiver<GuiEvent>,
     mut engine: Engine,
     mut session: saves::Session,
+    saved: bool,
 ) -> Result<(), String> {
+    let _activity_guard = SessionActivityGuard(hub);
     println!("引擎启动中…");
     engine.set_diagnostic_files(hub.id == 1);
     if let Some(frame) = engine.publish_frame() {
@@ -366,17 +455,20 @@ fn run_engine(
             }
             match event {
                 GuiEvent::ReturnToLauncher => {
-                    if engine.power_state() == PowerState::Off {
-                        // The normal shutdown checkpoint already ran. Retry a
-                        // failed write before releasing the slot.
-                        if let Err(error) = session.finish(&engine) {
-                            hub.set_save_status(Err(error));
-                        } else {
-                            return Ok(());
-                        }
+                    // Save any pending changes before releasing the save slot
+                    // and returning to the launcher.
+                    if handle_return_to_launcher(hub, || session.finish(&engine)) {
+                        return Ok(());
                     }
                 }
+                GuiEvent::SaveNow => {
+                    handle_save_now(hub, saved, || session.checkpoint(&engine, true));
+                }
                 GuiEvent::SaveAndClose => {
+                    if !saved {
+                        hub.request_close();
+                        return Ok(());
+                    }
                     match session.checkpoint(&engine, true) {
                         Some(Ok(message)) => {
                             println!("[save] 退出：{message}");
@@ -392,9 +484,9 @@ fn run_engine(
                     return Ok(());
                 }
                 GuiEvent::OpenFiles => {
-                    if let Err(error) = files.open(&engine) {
-                        hub.file_error(error);
-                    }
+                    handle_open_files(hub, engine.power_state() == PowerState::Running, || {
+                        files.open(&engine)
+                    });
                 }
                 GuiEvent::Install(package) => {
                     if let Err(reason) = engine.install_package(package) {
@@ -489,9 +581,7 @@ fn run_engine(
                 }
             }
         }
-        if let Err(error) = files.poll(&mut engine) {
-            hub.file_error(error);
-        }
+        apply_file_poll(hub, files.poll(&mut engine));
         let step_started = Instant::now();
         let finding = engine.finding_band();
         let result = engine.step();
@@ -541,6 +631,7 @@ fn run_engine(
             hub.set_power(power);
             if matches!(power, PowerState::Off | PowerState::Restarting) {
                 files = files::Manager::default();
+                hub.set_file_opening(false);
                 hub.confirm_companion(pending_companion, false);
                 pending_companion = 0;
                 test_touch_up_at = None;
@@ -626,7 +717,12 @@ fn run_engine(
 fn save_frame_png(path: &Path, bgr: &[u8]) -> Result<(), String> {
     let pixels = bgr.len() / 3;
     let mut rgb = vec![0u8; pixels * 3];
-    for (dst, chunk) in rgb.chunks_exact_mut(3).zip(bgr.chunks_exact(3)) {
+    for (dst, chunk) in rgb
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(bgr.as_chunks::<3>().0.iter())
+    {
         dst[0] = chunk[2];
         dst[1] = chunk[1];
         dst[2] = chunk[0];
@@ -642,14 +738,101 @@ fn save_frame_png(path: &Path, bgr: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[test]
-fn boot_log_has_one_writer_per_directory_and_releases_the_lock() {
-    let dir = env::temp_dir().join(format!("n67-boot-log-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    let first = BootLog::acquire(&dir);
-    assert_eq!(first.path(), Some(dir.join("boot.log")));
-    assert_eq!(BootLog::acquire(&dir).path(), None);
-    drop(first);
-    assert_eq!(BootLog::acquire(&dir).path(), Some(dir.join("boot.log")));
-    std::fs::remove_dir_all(dir).unwrap();
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_log_has_one_writer_per_directory_and_releases_the_lock() {
+        let dir = env::temp_dir().join(format!("n67-boot-log-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let first = BootLog::acquire(&dir);
+        assert_eq!(first.path(), Some(dir.join("boot.log")));
+        assert_eq!(BootLog::acquire(&dir).path(), None);
+        drop(first);
+        assert_eq!(BootLog::acquire(&dir).path(), Some(dir.join("boot.log")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn return_to_launcher_failure_keeps_engine_alive_and_reports_error() {
+        let (hub, _rx) = GuiHub::new();
+        hub.set_save_pending(true);
+        assert!(!handle_return_to_launcher(&hub, || Err("磁盘空间不足".into())));
+        assert!(!hub.save_pending());
+        assert_eq!(hub.last_save_status(), Some(Err("磁盘空间不足".into())));
+
+        hub.set_save_pending(true);
+        hub.set_file_opening(true);
+        assert!(handle_return_to_launcher(&hub, || Ok(())));
+        assert!(!hub.save_pending());
+        assert!(!hub.file_opening());
+    }
+
+    #[test]
+    fn save_now_handles_temporary_not_ready_and_results() {
+        let (hub, _rx) = GuiHub::new();
+        hub.set_save_pending(true);
+        handle_save_now(&hub, false, || None);
+        assert!(!hub.save_pending());
+        assert_eq!(hub.last_save_status(), None);
+
+        hub.set_save_pending(true);
+        handle_save_now(&hub, true, || None);
+        assert!(!hub.save_pending());
+        assert_eq!(
+            hub.last_save_status(),
+            Some(Err("手环尚未就绪，请稍后再保存。".into()))
+        );
+
+        hub.set_save_pending(true);
+        handle_save_now(&hub, true, || Some(Ok("已保存 12:00:00".into())));
+        assert!(!hub.save_pending());
+        assert_eq!(hub.last_save_status(), Some(Ok("已保存 12:00:00".into())));
+    }
+
+    #[test]
+    fn open_files_and_session_guard_always_reset_opening_flags() {
+        let (hub, _rx) = GuiHub::new();
+        hub.set_file_opening(true);
+        handle_open_files(&hub, false, || unreachable!("not running"));
+        assert!(!hub.file_opening());
+        assert_eq!(hub.last_file_error(), None);
+
+        hub.set_file_opening(true);
+        handle_open_files(&hub, true, || Err("无法连接手环文件系统".into()));
+        assert!(!hub.file_opening());
+        assert_eq!(hub.last_file_error().as_deref(), Some("无法连接手环文件系统"));
+
+        // Async launch keeps file_opening true until Manager::poll reports completion.
+        hub.set_file_opening(true);
+        handle_open_files(&hub, true, || Ok(()));
+        assert!(hub.file_opening());
+
+        apply_file_poll(&hub, files::PollOutcome { open_done: Some(Ok(())), error: None });
+        assert!(!hub.file_opening());
+
+        hub.set_file_opening(true);
+        apply_file_poll(
+            &hub,
+            files::PollOutcome { open_done: Some(Err("系统文件管理器未响应".into())), error: None },
+        );
+        assert!(!hub.file_opening());
+        assert_eq!(hub.last_file_error().as_deref(), Some("系统文件管理器未响应"));
+
+        hub.set_file_opening(true);
+        apply_file_poll(
+            &hub,
+            files::PollOutcome { open_done: None, error: Some("手环文件连接已断开".into()) },
+        );
+        assert!(!hub.file_opening());
+        assert_eq!(hub.last_file_error().as_deref(), Some("手环文件连接已断开"));
+
+        {
+            let _guard = SessionActivityGuard(&hub);
+            hub.set_file_opening(true);
+            hub.set_save_pending(true);
+        }
+        assert!(!hub.file_opening());
+        assert!(!hub.save_pending());
+    }
 }

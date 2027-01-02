@@ -195,14 +195,14 @@ unsafe extern "C" fn reply_hook(_: CpuHandle, address: u64, _: u32, data: *mut c
         (PackageKind::Watchface, Phase::Prepare) if address == p.face_ready => 0x10,
         (PackageKind::Watchface, Phase::Receive) if address == p.face_result => 0x15,
         (PackageKind::QuickApp, Phase::Receive | Phase::AwaitApp) if address == p.app_result => {
-            let Some(bytes) = s.read_bytes(ptr + 0x14, 4) else { return };
-            let name = u32::from_le_bytes(bytes.try_into().unwrap());
+            let Some(bytes) = s.read_array::<4>(ptr + 0x14) else { return };
+            let name = u32::from_le_bytes(bytes);
             if s.read_c_string(name as u64, 64) != job.package.id.as_bytes() { return; }
             0x10
         }
         _ => return,
     };
-    let reply = s.read_bytes(ptr + offset, 1).map(|v| v[0]);
+    let reply = s.read_array::<1>(ptr + offset).map(|[b]| b);
     if let Some(job) = &mut s.installer.job { job.reply = reply; }
 }
 
@@ -377,7 +377,7 @@ pub(super) fn returned(s: &mut EngineState) {
         }
         Phase::Lookup => {
             s.installer.uncertain = false;
-            let active = result != 0 && s.read_bytes(result as u32 as u64 + 0x90, 1).as_deref() == Some(&[1]);
+            let active = result != 0 && s.read_array::<1>(result as u32 as u64 + 0x90) == Some([1]);
             s.installer.status = if active {
                 InstallStatus::Success(format!("表盘 {} 已安装并启用", job.package.id))
             } else if result != 0 {

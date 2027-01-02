@@ -4,13 +4,15 @@ use crate::font::{FontLine, GlyphCapture, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH
 use crate::nand::{DATA, PAGE, SYSTEM_PAGES};
 use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
 use std::any::Any;
+use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::marker::PhantomPinned;
+use std::num::NonZeroU16;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -154,6 +156,16 @@ impl NandSource {
         match &self.0 {
             NandBacking::Memory(bytes) => bytes.len() as u64,
             NandBacking::File { len, .. } => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn clear_cache(&mut self) {
+        if let NandBacking::File { cache, .. } = &mut self.0 {
+            cache.fill(None);
         }
     }
 
@@ -458,6 +470,38 @@ struct TimerContext {
 }
 
 #[derive(Default)]
+enum LastTransfer {
+    #[default]
+    Idle,
+    Nand(u64),
+    Hci(Vec<u8>),
+}
+
+impl LastTransfer {
+    fn display(&self) -> Cow<'static, str> {
+        match self {
+            Self::Idle => Cow::Borrowed("idle"),
+            Self::Nand(value) => Cow::Owned(format!("{value:#x}")),
+            Self::Hci(bytes) => Cow::Owned(hex_string(bytes)),
+        }
+    }
+}
+
+struct EngineInit {
+    ops: CpuOps,
+    nor: Box<[u8]>,
+    bt: Box<[u8]>,
+    psram: Box<[u8]>,
+    ram: Box<[u8]>,
+    nand_image: NandSource,
+    data_pages: Pages,
+    font_path: PathBuf,
+    log_path: Option<PathBuf>,
+    emit_enabled: bool,
+    firmware: Firmware,
+}
+
+#[derive(Default)]
 struct ControllerState {
     ctrl: HashMap<u64, u64>,
     // The controller only returns zeroes; its status reports availability.
@@ -499,12 +543,12 @@ struct EngineState {
     analog: HashMap<u8, u64>,
     queue: VecDeque<u64>,
     flash: HashMap<u64, u64>,
-    rx: Vec<u8>,
+    rx: VecDeque<u8>,
     ps: HashMap<u64, u64>,
     reads: u64,
-    last_transfer: Option<String>,
+    last_transfer: LastTransfer,
     nand: HashMap<u64, u64>,
-    fifo: Vec<u8>,
+    fifo: VecDeque<u8>,
     controllers: [ControllerState; 2],
 
     lines: VecDeque<Vec<u8>>,
@@ -636,7 +680,7 @@ impl Engine {
             if seed_root.exists() {
                 let seed_disk = build_nand(&seed_root)
                     .map_err(|e| format!("build seed NAND {}: {}", seed_root.display(), e))?;
-                let pages = (seed_disk.len() + PAGE - 1) / PAGE;
+                let pages = seed_disk.len().div_ceil(PAGE);
                 for page in 0..pages {
                     let start = page * PAGE;
                     let end = (start + PAGE).min(seed_disk.len());
@@ -653,19 +697,19 @@ impl Engine {
             .file_name()
             .map(|name| name == "vela_ap.bin")
             .unwrap_or(false);
-        let state = Box::new(EngineState::new(
+        let state = Box::new(EngineState::new(EngineInit {
             ops,
             nor,
             bt,
             psram,
             ram,
-            cfg.nand_image,
+            nand_image: cfg.nand_image,
             data_pages,
-            cfg.font_ttf,
-            cfg.log_path,
-            is_ap,
-            info,
-        ));
+            font_path: cfg.font_ttf,
+            log_path: cfg.log_path,
+            emit_enabled: is_ap,
+            firmware: info,
+        }));
         let mut engine = Engine {
         cpu,
         state,
@@ -735,8 +779,8 @@ impl Engine {
             && self.state.touch_queue.is_empty()
             && self
                 .state
-                .read_bytes(self.state.wizard_address(), 1)
-                .is_some_and(|v| matches!((v[0], paired), (1, true) | (6, false)))
+                .read_array::<1>(self.state.wizard_address())
+                .is_some_and(|[v]| matches!((v, paired), (1, true) | (6, false)))
         {
             self.push_touch(1, 1, 0x02);
             self.push_touch(1, 1, 0x08);
@@ -865,6 +909,9 @@ impl Engine {
             std::thread::sleep(delay);
         }
         if matches!(self.state.power, PowerState::Off | PowerState::Restarting) {
+            if self.state.power == PowerState::Off {
+                self.release_caches_on_power_off();
+            }
             return self.persist_log();
         }
         let next_pc = self.cpu.reg_read(reg::PC);
@@ -905,6 +952,19 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    fn release_caches_on_power_off(&mut self) {
+        self.cpu.release_caches();
+        let s = &mut self.state;
+        s.committed_frame = None;
+        s.cached_frame = None;
+        s.lcd.upper = None;
+        s.nand_image.clear_cache();
+        s.font_lines.clear();
+        s.font_lines.shrink_to_fit();
+        s.setup_icon = OnceCell::new();
+        s.qr_canvas = None;
     }
 
     /// Publish the current SRAM framebuffer, in 336*480*3 BGR byte order.
@@ -1042,7 +1102,8 @@ impl Engine {
                     eprintln!("[framedump] dumped at frame {f}");
                 }
             }
-            if std::env::var_os("N67_DUMP_DARK").is_some() {
+            static DUMP_DARK: OnceLock<bool> = OnceLock::new();
+            if *DUMP_DARK.get_or_init(|| std::env::var_os("N67_DUMP_DARK").is_some()) {
                 let f = self.state.screen_frames;
                 let nz = frame.iter().filter(|&&b| b != 0).count();
                 if f > 350 && nz < 40000 {
@@ -1119,13 +1180,14 @@ impl Engine {
             .collect::<Vec<_>>()
             .join(" | ");
         let _ = writeln!(out, "NSH {}", nsh);
+        let last_transfer = s.last_transfer.display();
         let _ = writeln!(
             out,
             "HCI TX {} history {} unread {} NAND {}",
             s.hci_count,
             s.hci_history_len,
             s.hci_unread.len(),
-            s.last_transfer.as_deref().unwrap_or("idle")
+            last_transfer
         );
         let framebuf_base = s
             .framebuf_base
@@ -1240,11 +1302,28 @@ fn framebuffer_psram_offset(base: u64) -> Option<usize> {
     (offset <= (PSRAM_SIZE - FRAME_BYTES) as u64).then_some(offset as usize)
 }
 
+/// Borrow a slice directly from PSRAM across any of its 4 guest aliases,
+/// avoiding a temporary allocation and copy when the read stays inside PSRAM.
+#[inline]
+fn psram_slice(psram: &[u8], addr: u64, len: usize) -> Option<&[u8]> {
+    let base = match addr >> 24 {
+        0x18 | 0x19 => 0x1800_0000,
+        0x1c | 0x1d => 0x1c00_0000,
+        0x38 | 0x39 => 0x3800_0000,
+        0x3c | 0x3d => 0x3c00_0000,
+        _ => return None,
+    };
+    let start = (addr - base) as usize;
+    let end = start.checked_add(len)?;
+    psram.get(start..end)
+}
+
 /// Leak each guest font file once per process and share the static bytes
 /// between the display repair (ab_glyph) and the egui text renderer, so the
 /// 7 MB TTF lives in memory exactly once regardless of engine count.
 pub fn static_font(path: &Path) -> Option<&'static [u8]> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<&'static [u8]>>>> = OnceLock::new();
+    type FontCache = Mutex<HashMap<PathBuf, Option<&'static [u8]>>>;
+    static CACHE: OnceLock<FontCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(hit) = guard.get(path) {
@@ -1300,14 +1379,15 @@ fn repair_setup_icon(s: &EngineState, frame: &mut [u8]) -> bool {
     // Reject any page that already has real content in the logo band.
     let mut bright = 0usize;
     for y in 203..=276 {
-        for x in 0..FRAME_WIDTH {
-            if pixel_rgb(frame, x, y).iter().copied().max().unwrap_or(0) > 60 {
+        let row = &frame[y * FRAME_WIDTH * 3..(y + 1) * FRAME_WIDTH * 3];
+        for px in row.as_chunks::<3>().0 {
+            if px[0].max(px[1]).max(px[2]) > 60 {
                 bright += 1;
+                if bright > 200 {
+                    return false;
+                }
             }
         }
-    }
-    if bright > 200 {
-        return false;
     }
 
     let icon = s.setup_icon.get_or_init(|| {
@@ -1383,8 +1463,10 @@ fn repair_qrcode(frame: &mut [u8], bits: &[u8]) -> bool {
         let mut count = 0usize;
         let mut x0 = FRAME_WIDTH;
         let mut x1 = 0usize;
-        for x in 40..296 {
-            if pixel_rgb(frame, x, y).iter().copied().min().unwrap_or(0) >= 190 {
+        let row = &frame[(y * FRAME_WIDTH + 40) * 3..(y * FRAME_WIDTH + 296) * 3];
+        for (dx, px) in row.as_chunks::<3>().0.iter().enumerate() {
+            if px[0].min(px[1]).min(px[2]) >= 190 {
+                let x = 40 + dx;
                 count += 1;
                 x0 = x0.min(x);
                 x1 = x1.max(x);
@@ -1620,19 +1702,20 @@ fn repair_screen_font_cached(s: &EngineState, frame: &mut [u8]) -> bool {
             .unwrap_or([0, 0, 0]);
 
         // Estimate font size from CJK advance if available, else box height.
-        let mut cjk_x: Vec<i16> = line
-            .chars
-            .iter()
-            .filter(|(_, cp)| (0x2e80u32..=0x9fffu32).contains(*cp))
-            .map(|(ox, _)| *ox)
-            .collect();
-        cjk_x.sort_unstable();
+        // `line.chars` is a BTreeMap keyed by `ox`, so keys are already sorted.
         let mut size = 0i32;
-        for w in cjk_x.windows(2) {
-            let d = w[1] as i32 - w[0] as i32;
-            if d >= 8 && (size == 0 || d < size) {
-                size = d;
+        let mut prev_ox = None;
+        for (&ox, &cp) in &line.chars {
+            if !(0x2e80u32..=0x9fffu32).contains(&cp) {
+                continue;
             }
+            if let Some(prev) = prev_ox {
+                let d = ox as i32 - prev as i32;
+                if d >= 8 && (size == 0 || d < size) {
+                    size = d;
+                }
+            }
+            prev_ox = Some(ox);
         }
         let size = if size == 0 {
             ((line.bbox[3] - line.bbox[1] + 1) as f32).max(10.0)
@@ -1645,8 +1728,16 @@ fn repair_screen_font_cached(s: &EngineState, frame: &mut [u8]) -> bool {
         // re-rasterised on this frame. The vertical band stays within the
         // measured ink box so the button/card background is never painted
         // outside its rounded edge.
-        let min_ox = line.chars.keys().copied().min().unwrap_or(line.ox) as i32 + line.dx;
-        let max_ox = line.chars.keys().copied().max().unwrap_or(line.ox) as i32 + line.dx;
+        let min_ox = line
+            .chars
+            .first_key_value()
+            .map_or(line.ox, |(&ox, _)| ox) as i32
+            + line.dx;
+        let max_ox = line
+            .chars
+            .last_key_value()
+            .map_or(line.ox, |(&ox, _)| ox) as i32
+            + line.dx;
         let ex0 = (min_ox - 3).clamp(0, FRAME_WIDTH as i32 - 1) as usize;
         let ex1 = (max_ox + size as i32 + 4).clamp(ex0 as i32, FRAME_WIDTH as i32 - 1) as usize;
         let ey0 = (y0 as i32 - 3).clamp(0, FRAME_HEIGHT as i32 - 1) as usize;
@@ -1704,19 +1795,20 @@ fn repair_screen_font_cached(s: &EngineState, frame: &mut [u8]) -> bool {
 }
 
 impl EngineState {
-    fn new(
-        ops: CpuOps,
-        nor: Box<[u8]>,
-        bt: Box<[u8]>,
-        psram: Box<[u8]>,
-        ram: Box<[u8]>,
-        nand_image: NandSource,
-        data_pages: Pages,
-        font_path: PathBuf,
-        log_path: Option<PathBuf>,
-        emit_enabled: bool,
-        firmware: Firmware,
-    ) -> Self {
+    fn new(init: EngineInit) -> Self {
+        let EngineInit {
+            ops,
+            nor,
+            bt,
+            psram,
+            ram,
+            nand_image,
+            data_pages,
+            font_path,
+            log_path,
+            emit_enabled,
+            firmware,
+        } = init;
         let mut flash = HashMap::new();
         flash.insert(12, 16 << 9);
         let mut ps = HashMap::new();
@@ -1777,12 +1869,12 @@ impl EngineState {
             analog: HashMap::new(),
             queue: VecDeque::new(),
             flash,
-            rx: Vec::new(),
+            rx: VecDeque::new(),
             ps,
             reads: 0,
-            last_transfer: None,
+            last_transfer: LastTransfer::Idle,
             nand: HashMap::new(),
-            fifo: Vec::new(),
+            fifo: VecDeque::new(),
             controllers: [ControllerState::default(), ControllerState::default()],
             lines: VecDeque::new(),
             framebuf_base: std::env::var("N67_FB_BASE")
@@ -1902,6 +1994,13 @@ impl EngineState {
         self.storage_revision = self.storage_revision.wrapping_add(1);
     }
 
+    #[inline]
+    fn read_array<const N: usize>(&self, address: u64) -> Option<[u8; N]> {
+        let mut bytes = [0u8; N];
+        self.ops.mem_read(address, &mut bytes).ok()?;
+        Some(bytes)
+    }
+
     fn read_bytes(&self, address: u64, size: usize) -> Option<Vec<u8>> {
         let mut bytes = vec![0u8; size];
         self.ops.mem_read(address, &mut bytes).ok().map(|_| bytes)
@@ -1960,11 +2059,13 @@ impl EngineState {
         if address == 0 {
             return Vec::new();
         }
-        let Some(bytes) = self.read_bytes(address, max_len) else {
+        let Some(mut bytes) = self.read_bytes(address, max_len) else {
             return Vec::new();
         };
-        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-        bytes[..end].to_vec()
+        if let Some(end) = bytes.iter().position(|&b| b == 0) {
+            bytes.truncate(end);
+        }
+        bytes
     }
 
     fn idle_irq(&mut self) {
@@ -2007,7 +2108,7 @@ impl EngineState {
             return;
         }
         // N67 polls several times per tick.
-        if self.ticks % 4 == 0 {
+        if self.ticks.is_multiple_of(4) {
             self.idle_pause = Some(Duration::from_millis(4));
         }
     }
@@ -2570,8 +2671,8 @@ unsafe extern "C" fn emit_hook(_uc: CpuHandle, _address: u64, _size: u32, user_d
     }
     let s = &mut *(user_data as *mut EngineState);
     let pointer = s.ops.reg_read(reg::R1);
-    if let Some(byte) = s.read_bytes(pointer, 1) {
-        s.log.push(byte[0]);
+    if let Some([byte]) = s.read_array::<1>(pointer) {
+        s.log.push(byte);
         if s.log.len() >= LOG_CAP {
             // Ring behaviour: drop the oldest quarter so the newest output
             // (the part diagnostics read) always survives.
@@ -2622,7 +2723,7 @@ fn complete_serial_tx(s: &EngineState, p67: bool) -> bool {
     if s.ops.reg_read(reg::R4) != port || !s.write_bytes(port + tx, &1u16.to_le_bytes()) {
         return false;
     }
-    match s.read_bytes(port + sleep, 2).as_deref() {
+    match s.read_array::<2>(port + sleep) {
         Some([1, 0]) => s.write_bytes(port + sleep + 1, &[1]),
         Some(_) => true,
         None => false,
@@ -2640,7 +2741,7 @@ unsafe extern "C" fn send_hook(_uc: CpuHandle, address: u64, _size: u32, user_da
     // HCI packet. Preserve normal frames in full and bound pathological reads.
     let length = s.ops.reg_read(reg::R3).min(HCI_CAPTURE_LIMIT as u64) as usize;
     if let Some(bytes) = s.read_bytes(pointer, length) {
-        s.last_transfer = Some(hex_string(&bytes));
+        s.last_transfer = LastTransfer::Hci(bytes.clone());
         // Only the unread queue is consumed. Keep the bounded diagnostic
         // count without retaining a second copy of every payload.
         s.hci_history_len = (s.hci_history_len + 1).min(HCI_HISTORY_LIMIT);
@@ -2902,8 +3003,25 @@ unsafe extern "C" fn zinitix_hook(_uc: CpuHandle, address: u64, _size: u32, user
 }
 
 fn zinitix_transfer(s: &mut EngineState, write: bool, pointer: u64, count: usize) {
+    // Most touch controller I2C transfers are 2 or 10 bytes (<= 258 bytes).
+    // Keep them on the stack instead of heap-allocating on every poll.
+    const STACK_MAX: usize = 258;
     if write {
-        if let Some(bytes) = s.read_bytes(pointer, count) {
+        let mut stack_buf = [0u8; STACK_MAX];
+        let mut heap_buf = Vec::new();
+        let bytes: Option<&[u8]> = if count <= STACK_MAX {
+            s.ops
+                .mem_read(pointer, &mut stack_buf[..count])
+                .ok()
+                .map(|()| &stack_buf[..count])
+        } else {
+            heap_buf.resize(count, 0);
+            s.ops
+                .mem_read(pointer, &mut heap_buf)
+                .ok()
+                .map(|()| heap_buf.as_slice())
+        };
+        if let Some(bytes) = bytes {
             if bytes.len() >= 2 {
                 let written_reg = u16::from_le_bytes([bytes[0], bytes[1]]) as u64;
                 if s.touch_debug {
@@ -2924,11 +3042,23 @@ fn zinitix_transfer(s: &mut EngineState, write: bool, pointer: u64, count: usize
             }
         }
     } else {
-        let mut payload = s.tp.get(&s.last_reg).cloned().unwrap_or_default();
-        payload.resize(count, 1);
-        if payload.len() > count {
-            payload.truncate(count);
-        }
+        let mut stack_buf = [1u8; STACK_MAX];
+        let mut heap_buf = Vec::new();
+        let payload: &mut [u8] = if count <= STACK_MAX {
+            let buf = &mut stack_buf[..count];
+            if let Some(saved) = s.tp.get(&s.last_reg) {
+                let copy = saved.len().min(count);
+                buf[..copy].copy_from_slice(&saved[..copy]);
+            }
+            buf
+        } else {
+            heap_buf.resize(count, 1);
+            if let Some(saved) = s.tp.get(&s.last_reg) {
+                let copy = saved.len().min(count);
+                heap_buf[..copy].copy_from_slice(&saved[..copy]);
+            }
+            heap_buf.as_mut_slice()
+        };
         if s.last_reg == 0x126 && count == 2 && !s.touch_queue.is_empty() {
             // In gesture mode the controller reports wake first. Keep the actual
             // tap queued until the driver switches back to coordinate reports.
@@ -2939,11 +3069,10 @@ fn zinitix_transfer(s: &mut EngineState, write: bool, pointer: u64, count: usize
             if s.drag_started {
                 s.touch_queue.sample_drag(s.touch_position);
             }
-            let report = s.touch_queue.front();
-            if let Some(report) = report {
-                payload = touch_payload(report).to_vec();
+            if let Some(report) = s.touch_queue.front() {
+                payload.copy_from_slice(&touch_payload(report));
             }
-            if s.write_bytes(pointer, &payload) {
+            if s.write_bytes(pointer, payload) {
                 if let Some(report) = s.touch_queue.pop_front() {
                     s.touch_reports += 1;
                     s.touch_work_pending = false;
@@ -2969,7 +3098,7 @@ fn zinitix_transfer(s: &mut EngineState, write: bool, pointer: u64, count: usize
                 eprintln!("[zinitix] R reg=0x80 n=10 idle payload={}", hex);
             }
         } else {
-            let _ = s.write_bytes(pointer, &payload);
+            let _ = s.write_bytes(pointer, payload);
         }
     }
     s.ops.reg_write(reg::R0, 0);
@@ -2999,14 +3128,14 @@ unsafe extern "C" fn software_draw_hook(
     }
     let s = &*(user_data as *mut EngineState);
     let context = s.ops.reg_read(reg::R4);
-    let Some(table_bytes) = s.read_bytes(0xc247064, 60) else {
+    let Some(table_bytes) = s.read_array::<60>(0xc247064) else {
         return;
     };
     let offsets = [
         20u64, 16, 48, 32, 24, 36, 40, 44, 52, 56, 60, 64, 68, 72, 84,
     ];
-    for (offset, chunk) in offsets.iter().zip(table_bytes.chunks_exact(4)) {
-        let value = u32::from_le_bytes(chunk.try_into().unwrap());
+    for (offset, chunk) in offsets.iter().zip(table_bytes.as_chunks::<4>().0) {
+        let value = u32::from_le_bytes(*chunk);
         let _ = s.write_u32(context + *offset, value);
     }
     let _ = s.write_u32(context + 76, 44);
@@ -3046,7 +3175,34 @@ unsafe extern "C" fn lcd_copy_hook(
     // hardware a DMA worker copies that half into the PSRAM display buffers;
     // without it the guest's snapshot/scroll layers keep reading stale pixel
     // data and show garbled stripes while scrolling.
-    if let Some(bytes) = s.read_bytes(source, size) {
+    // Fast path when `source` lies directly inside SRAM (all normal half-frame
+    // and full-frame flushes): mirror into PSRAM and assemble the atomic frame
+    // without allocating a temporary half-frame Vec or reallocating on the lower half.
+    if let Some(ram_off) = source
+        .checked_sub(0x2000_0000)
+        .and_then(|off| usize::try_from(off).ok())
+        .filter(|&off| off.checked_add(size).is_some_and(|end| end <= s.ram.len()))
+    {
+        if destination != 0 {
+            let _ = s.write_bytes(destination, &s.ram[ram_off..ram_off + size]);
+        } else if size == FRAME_BYTES / 2 {
+            if let Some(off) = lcd_half_offset(source) {
+                let off = off as usize;
+                for base in [BOOT_DISPLAY_BASE, BOOT_DISPLAY_BASE + FRAME_BYTES as u64] {
+                    if let Some(psram_off) = framebuffer_psram_offset(base) {
+                        s.psram[psram_off + off..psram_off + off + size]
+                            .copy_from_slice(&s.ram[ram_off..ram_off + size]);
+                    }
+                }
+                s.frame_ready = true;
+            }
+        }
+        if s.atomic_swap {
+            if let Some(frame) = s.lcd.accept_slice(destination, source, &s.ram[ram_off..ram_off + size]) {
+                atomic_commit(s, frame);
+            }
+        }
+    } else if let Some(bytes) = s.read_bytes(source, size) {
         if destination != 0 {
             let _ = s.write_bytes(destination, &bytes);
         } else if size == FRAME_BYTES / 2 {
@@ -3069,12 +3225,11 @@ unsafe extern "C" fn lcd_copy_hook(
     // pixel copy synchronously, so emulate that completion token. Otherwise
     // the next 0x26391c display wait (0xc5230e0 -> 0xc0bcaf0) blocks forever
     // after the initial token is consumed, stalling the UI task.
-    if let Some(ptr_bytes) = s.read_bytes(0x200a_ee58, 4) {
-        let sem =
-            u32::from_le_bytes([ptr_bytes[0], ptr_bytes[1], ptr_bytes[2], ptr_bytes[3]]) as u64;
+    if let Some(ptr_bytes) = s.read_array::<4>(0x200a_ee58) {
+        let sem = u32::from_le_bytes(ptr_bytes) as u64;
         if sem != 0 {
-            if let Some(count_bytes) = s.read_bytes(sem, 2) {
-                let count = i16::from_le_bytes([count_bytes[0], count_bytes[1]]);
+            if let Some(count_bytes) = s.read_array::<2>(sem) {
+                let count = i16::from_le_bytes(count_bytes);
                 if count <= 0 {
                     let _ = s.write_bytes(sem, &1i16.to_le_bytes());
                 }
@@ -3097,7 +3252,7 @@ const ICON_BYTES: u64 = ((ICON_MAX_W * ICON_MAX_H * 4 + 0xfff) & !0xfff) as u64;
 unsafe extern "C" fn qr_matrix_hook(_: CpuHandle, _: u64, _: u32, data: *mut c_void) {
     let Some(s) = (data as *mut EngineState).as_mut() else { return };
     s.qr_canvas = None;
-    let word = |a| s.read_bytes(a, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64);
+    let word = |a| s.read_array::<4>(a).map(|b| u32::from_le_bytes(b) as u64);
     let Some(obj) = word(s.ops.reg_read(reg::R7) + 0x1c) else { return };
     if word(obj + 0x44).is_none() { return; }
     let matrix = s.ops.reg_read(reg::R11);
@@ -3144,14 +3299,14 @@ unsafe extern "C" fn indexed_icon_hook(_: CpuHandle, _: u64, _: u32, data: *mut 
         return;
     }
     let src = s.ops.reg_read(reg::R3);
-    let Some(desc) = s.read_bytes(src, 32) else {
+    let Some(desc) = s.read_array::<32>(src) else {
         return;
     };
     let word = |i: usize| u32::from_le_bytes(desc[i..i + 4].try_into().unwrap()) as usize;
     if word(0) != 0x7615600d || word(24) as u64 != src + 192 || word(28) != word(24) {
         return;
     }
-    let Some(rect) = s.read_bytes(s.ops.reg_read(reg::R2), 8) else {
+    let Some(rect) = s.read_array::<8>(s.ops.reg_read(reg::R2)) else {
         return;
     };
     let coord = |i: usize| i16::from_le_bytes([rect[i], rect[i + 1]]) as i32;
@@ -3162,7 +3317,10 @@ unsafe extern "C" fn indexed_icon_hook(_: CpuHandle, _: u64, _: u32, data: *mut 
     if format[0] == 7 {
         if w == h && word(8) == h && stride * 8 == word(4) && w <= word(4) {
             if let Some(bits) = &s.qr_canvas {
-                if env_enabled("N67_QR_TRACE") { eprintln!("QR canvas src {src:x} ptr {ptr:x} w {w} n {}", bits[0]); }
+                static QR_TRACE: OnceLock<bool> = OnceLock::new();
+                if *QR_TRACE.get_or_init(|| env_enabled("N67_QR_TRACE")) {
+                    eprintln!("QR canvas src {src:x} ptr {ptr:x} w {w} n {}", bits[0]);
+                }
                 // The QR encoder buffer and the LVGL image descriptor are
                 // separate allocations. Match the 1bpp square dimensions;
                 // pointer equality would reject the valid QR image.
@@ -3218,7 +3376,7 @@ fn snapshot_pitch(fmt: u8, tag: usize, stored: usize, stride: usize, width: usiz
     }
     match (fmt, tag) {
         (4, 0x770000) if stride == stored * 3 => Some(stored),
-        (5, 0x10000) if stride % 4 == 0 && (stored..=ICON_MAX_W).contains(&(stride / 4)) => {
+        (5, 0x10000) if stride.is_multiple_of(4) && (stored..=ICON_MAX_W).contains(&(stride / 4)) => {
             Some(stride / 4)
         }
         _ => None,
@@ -3229,7 +3387,7 @@ fn compact_snapshot(pixels: &mut Vec<u8>, width: usize, pitch: usize) -> bool {
     if width == 0
         || !(width..=ICON_MAX_W).contains(&pitch)
         || pixels.is_empty()
-        || pixels.len() % (pitch * 4) != 0
+        || !pixels.len().is_multiple_of(pitch * 4)
     {
         return false;
     }
@@ -3259,12 +3417,12 @@ fn expand_indexed_icon(
     }
     // The cached palette is premultiplied; LVGL applies alpha while blending.
     let mut colors = [[0u8; 4]; 256];
-    for (color, entry) in colors.iter_mut().zip(palette.chunks_exact(4)) {
-        let alpha = u16::from(entry[3]);
-        if alpha != 0 {
+    for (color, entry) in colors.iter_mut().zip(palette.as_chunks::<4>().0) {
+        if let Some(alpha) = NonZeroU16::new(u16::from(entry[3])) {
+            let a = alpha.get();
             color[3] = entry[3];
             for c in 0..3 {
-                color[c] = ((u16::from(entry[c]) * 255 + alpha / 2) / alpha).min(255) as u8;
+                color[c] = ((u16::from(entry[c]) * 255 + a / 2) / alpha).min(255) as u8;
             }
         }
     }
@@ -3325,7 +3483,7 @@ unsafe extern "C" fn capture_glyph_hook(
     let s = &mut *(user_data as *mut EngineState);
     let position = s.ops.reg_read(reg::R2);
     let codepoint = s.ops.reg_read(reg::R3) as u32;
-    let Some(bytes) = s.read_bytes(position, 4) else {
+    let Some(bytes) = s.read_array::<4>(position) else {
         return;
     };
     let ox = i16::from_le_bytes([bytes[0], bytes[1]]);
@@ -3434,20 +3592,16 @@ unsafe extern "C" fn capture_glyph_end_hook(
     let line = s.font_lines.entry(key).or_insert_with(|| FontLine {
         ox: glyph.ox,
         oy: glyph.oy,
-        chars: BTreeMap::new(),
+        chars: std::collections::BTreeMap::new(),
         bbox: [glyph.x0, glyph.y0, glyph.x1, glyph.y1],
-        frame: s.steps,
-        glyphs: Vec::new(),
         dx: new_dx,
         dy: new_dy,
-        offs: BTreeMap::new(),
+        offs: std::collections::BTreeMap::new(),
     });
     if fresh {
         line.ox = glyph.ox;
         line.oy = glyph.oy;
-        line.glyphs.clear();
         line.bbox = [glyph.x0, glyph.y0, glyph.x1, glyph.y1];
-        line.frame = s.steps;
         line.dx = new_dx;
         line.dy = new_dy;
     } else {
@@ -3462,7 +3616,6 @@ unsafe extern "C" fn capture_glyph_end_hook(
         glyph.ox,
         (glyph.x0 - glyph.ox as i32, glyph.y0 - glyph.oy as i32),
     );
-    line.glyphs.push((glyph.codepoint, glyph.x0, glyph.y0));
 }
 
 fn repair_frame(s: &mut EngineState, frame: &mut [u8]) {
@@ -3498,7 +3651,7 @@ unsafe extern "C" fn trace_pixcall_hook(
     let s = &*(user_data as *const EngineState);
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    if n % 2000 == 0 {
+    if n.is_multiple_of(2000) {
         eprintln!(
             "[pixcall] #{n} step={} lr={:#x} r0={:#x} r1={:#x} r2={:#x} r3={:#x}",
             s.steps,
@@ -3530,7 +3683,7 @@ unsafe extern "C" fn fast_blend_hook(
     if trace_fast() {
         static HIT: AtomicU64 = AtomicU64::new(0);
         let n = HIT.fetch_add(1, Ordering::Relaxed);
-        if n % 500 == 0 {
+        if n.is_multiple_of(500) {
             eprintln!(
                 "[fblend-hit] #{n} step={} sl={:#x} dest={:#x} r2={:#x} r5={:#x} r6={:#x} r8={:#x} r7={:#x}",
                 s.steps,
@@ -3585,7 +3738,7 @@ unsafe extern "C" fn fast_blend_hook(
     for y in y0..=y1 {
         let base = dest + ((stride * y + x0) * 3) as u64;
         let offset = (base - 0x2000_0000) as usize;
-        for px in s.ram[offset..offset + width].chunks_exact_mut(3) {
+        for px in s.ram[offset..offset + width].as_chunks_mut::<3>().0 {
             blend_pixel(px, &color, opacity & 0xff, None);
         }
         atomic_note_write(s, base, width as u64);
@@ -3593,7 +3746,7 @@ unsafe extern "C" fn fast_blend_hook(
     if trace_fast() {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        if n % 100 == 0 || n < 10 {
+        if n.is_multiple_of(100) || n < 10 {
             eprintln!(
                 "[fastblend] #{n} step={} y={y0}..{y1} x={x0}..{x1} opa={opacity:#x}",
                 s.steps
@@ -3616,20 +3769,26 @@ unsafe extern "C" fn split_alpha_hook(_: CpuHandle, _: u64, _: u32, data: *mut c
     {
         return;
     }
-    let Some(bytes) = s.read_bytes(s.ops.reg_read(reg::R7) + 4, 4) else {
+    let Some(bytes) = s.read_array::<4>(s.ops.reg_read(reg::R7) + 4) else {
         return;
     };
-    let stride = u32::from_le_bytes(bytes.try_into().unwrap()) as usize;
+    let stride = u32::from_le_bytes(bytes) as usize;
     if !(width * 4..=FRAME_WIDTH * 4).contains(&stride) {
         return;
     }
-    let Some(src) = s.read_bytes(s.ops.reg_read(reg::R0), (height - 1) * stride + width * 4) else {
+    let src_addr = s.ops.reg_read(reg::R0);
+    let src_len = (height - 1) * stride + width * 4;
+    let src = if let Some(slice) = psram_slice(&s.psram, src_addr, src_len) {
+        Cow::Borrowed(slice)
+    } else if let Some(buf) = s.read_bytes(src_addr, src_len) {
+        Cow::Owned(buf)
+    } else {
         return;
     };
     let mut pixels = Vec::with_capacity(width * height * 4);
     let mut mask = Vec::with_capacity(width * height);
     for row in src.chunks(stride) {
-        for px in row[..width * 4].chunks_exact(4) {
+        for px in row[..width * 4].as_chunks::<4>().0 {
             mask.push(px[3]);
             pixels.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }
@@ -3691,16 +3850,25 @@ unsafe extern "C" fn fast_surface_hook(_: CpuHandle, _: u64, _: u32, data: *mut 
     }
     let w = right - x + 1;
     let h = bottom - y + 1;
-    let read_plane = |ptr, stride, bpp| {
+    let psram = &s.psram;
+    let ops = &s.ops;
+    let read_plane = |ptr, stride, bpp| -> Option<Cow<'_, [u8]>> {
         if !(w..=FRAME_WIDTH).contains(&stride) {
             return None;
         }
-        s.read_bytes(ptr, ((h - 1) * stride + w) * bpp)
+        let len = ((h - 1) * stride + w) * bpp;
+        if let Some(slice) = psram_slice(psram, ptr, len) {
+            Some(Cow::Borrowed(slice))
+        } else {
+            let mut buf = vec![0u8; len];
+            ops.mem_read(ptr, &mut buf).ok()?;
+            Some(Cow::Owned(buf))
+        }
     };
     let src_stride = word(0x14);
     let mask_stride = word(0x10);
-    let src = if s.ops.reg_read(reg::R8) != 0 {
-        let Some(buf) = read_plane(s.ops.reg_read(reg::R10), src_stride, 4) else {
+    let src = if ops.reg_read(reg::R8) != 0 {
+        let Some(buf) = read_plane(ops.reg_read(reg::R10), src_stride, 4) else {
             return;
         };
         Some(buf)
@@ -3718,26 +3886,26 @@ unsafe extern "C" fn fast_surface_hook(_: CpuHandle, _: u64, _: u32, data: *mut 
     if src.is_none() && mask.is_none() {
         return;
     }
-    let color = s.ops.reg_read(reg::R9) + 8;
-    let Some(fill) = s.read_bytes(color, 4) else {
+    let color = ops.reg_read(reg::R9) + 8;
+    let mut fill = [0u8; 4];
+    if ops.mem_read(color, &mut fill).is_err() {
         return;
-    };
+    }
     let opacity = u32::from(stack[0x20]);
     let start = base + (y * FRAME_WIDTH + x) * 3;
     for row in 0..h {
         let offset = start + row * FRAME_WIDTH * 3;
         let target = &mut s.ram[offset..offset + w * 3];
-        for (col, px) in target.chunks_exact_mut(3).enumerate() {
-            let rgb = src
-                .as_ref()
-                .map_or(&fill[..], |buf| &buf[(row * src_stride + col) * 4..]);
-            blend_pixel(
-                px,
-                rgb,
-                opacity,
-                mask.as_ref().map(|buf| buf[row * mask_stride + col]),
-            );
+        let src_row = src.as_deref().map(|buf| &buf[row * src_stride * 4..]);
+        let mask_row = mask.as_deref().map(|buf| &buf[row * mask_stride..]);
+        for (col, px) in target.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let rgb = src_row.map_or(&fill[..], |buf| &buf[col * 4..]);
+            blend_pixel(px, rgb, opacity, mask_row.map(|buf| buf[col]));
         }
+    }
+    drop((src, mask));
+    for row in 0..h {
+        let offset = start + row * FRAME_WIDTH * 3;
         atomic_note_write(s, 0x2000_0000 + offset as u64, (w * 3) as u64);
     }
     s.ops.reg_write(reg::PC, 0xc24e3eb);
@@ -3773,10 +3941,15 @@ unsafe extern "C" fn fast_argb_bgr_hook(
     if s.ops.mem_read(src, src_bytes).is_err() {
         return;
     }
-    for i in 0..width {
-        out[3 * i] = src_bytes[4 * i];
-        out[3 * i + 1] = src_bytes[4 * i + 1];
-        out[3 * i + 2] = src_bytes[4 * i + 2];
+    for (src_px, out_px) in src_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<3>().0)
+    {
+        out_px[0] = src_px[0];
+        out_px[1] = src_px[1];
+        out_px[2] = src_px[2];
     }
     if s.ops.mem_write(dst, out).is_err() {
         return;
@@ -3785,7 +3958,7 @@ unsafe extern "C" fn fast_argb_bgr_hook(
     if trace_fast() {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        if n % 500 == 0 || n < 10 {
+        if n.is_multiple_of(500) || n < 10 {
             eprintln!(
                 "[fastargb] #{n} step={} src={src:#x} dst={dst:#x} w={width}",
                 s.steps
@@ -3847,7 +4020,7 @@ struct LcdTransfer {
 impl LcdTransfer {
     // Two 240-row transfers form one screen. A new upper half supersedes
     // any unfinished frame, even when the firmware switches PSRAM pages.
-    fn accept(&mut self, dst: u64, src: u64, bytes: Vec<u8>) -> Option<Vec<u8>> {
+    fn accept(&mut self, dst: u64, src: u64, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
         self.started = true;
         let pending = self.upper.take();
         if bytes.len() == FRAME_BYTES {
@@ -3858,6 +4031,7 @@ impl LcdTransfer {
             return None;
         }
         if lcd_half_offset(src)? == 0 {
+            bytes.reserve_exact(HALF as usize);
             self.upper = Some((if dst == 0 { 0 } else { dst + HALF }, bytes));
             return None;
         }
@@ -3866,6 +4040,32 @@ impl LcdTransfer {
             return None;
         }
         frame.extend_from_slice(&bytes);
+        Some(frame)
+    }
+
+    // Borrowed-slice variant for SRAM sources: allocates once with full-frame
+    // capacity on the upper half and appends the lower half with zero reallocation.
+    fn accept_slice(&mut self, dst: u64, src: u64, bytes: &[u8]) -> Option<Vec<u8>> {
+        self.started = true;
+        let pending = self.upper.take();
+        if bytes.len() == FRAME_BYTES {
+            return Some(bytes.to_vec());
+        }
+        const HALF: u64 = (FRAME_BYTES / 2) as u64;
+        if bytes.len() != HALF as usize {
+            return None;
+        }
+        if lcd_half_offset(src)? == 0 {
+            let mut frame = Vec::with_capacity(FRAME_BYTES);
+            frame.extend_from_slice(bytes);
+            self.upper = Some((if dst == 0 { 0 } else { dst + HALF }, frame));
+            return None;
+        }
+        let (expected, mut frame) = pending?;
+        if dst != expected {
+            return None;
+        }
+        frame.extend_from_slice(bytes);
         Some(frame)
     }
 }
@@ -3936,8 +4136,7 @@ unsafe extern "C" fn pan_display_hook(
         let state_ptr = s.ops.reg_read(reg::R3);
         let var_ptr = s.ops.reg_read(reg::R2);
         let read_word = |addr: u64| -> Option<u32> {
-            let bytes = s.read_bytes(addr, 4)?;
-            Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            s.read_array::<4>(addr).map(u32::from_le_bytes)
         };
         let yoffset = read_word(state_ptr.wrapping_add(0x1d8))
             .or_else(|| read_word(var_ptr.wrapping_add(0x14)));
@@ -3959,14 +4158,13 @@ unsafe extern "C" fn stop_vertical_throw(_: CpuHandle, _: u64, _: u32, data: *mu
         return;
     };
     let indev = s.ops.reg_read(reg::R4);
-    if !matches!(s.read_bytes(indev+0x40,1).as_deref(), Some([dir]) if dir & 15 == 12) {
+    if !matches!(s.read_array::<1>(indev + 0x40), Some([dir]) if dir & 15 == 12) {
         return;
     }
     if s.touch_debug {
         eprintln!(
             "[release] vertical velocity {:?}",
-            s.read_bytes(indev + 0x1e, 2)
-                .map(|v| i16::from_le_bytes([v[0], v[1]]))
+            s.read_array::<2>(indev + 0x1e).map(i16::from_le_bytes)
         );
     }
     s.write_bytes(indev + 0x1e, &[0; 2]);
@@ -4025,7 +4223,7 @@ unsafe extern "C" fn setup_page_hook(_: CpuHandle, address: u64, _: u32, data: *
             let charging = if s.battery_custom_percent.is_some() {
                 s.battery_charging && percent < 100
             } else {
-                s.read_bytes(0x200b_e26c, 1).as_deref() == Some(&[1])
+                s.read_array::<1>(0x200b_e26c) == Some([1])
             };
             if s.write_bytes(BATTERY_MESSAGE, &battery_message(percent, charging)) {
                 s.battery_sent = Some(percent);
@@ -4056,7 +4254,7 @@ impl EngineState {
 
 fn dispatch_wizard(s: &mut EngineState, views: u64, switch: u64) {
     let Some(page) = s.setup_request else { return };
-    let current = s.read_bytes(s.wizard_address(), 1).and_then(|v| v.first().copied());
+    let current = s.read_array::<1>(s.wizard_address()).map(|[b]| b);
     // The wizard destroys its controls on entering the watchface, but keeps
     // page 6 as the last page. A later re-pair must not block pending finds.
     if current == Some(page) {
@@ -4064,8 +4262,8 @@ fn dispatch_wizard(s: &mut EngineState, views: u64, switch: u64) {
         return;
     }
     if !matches!(current, Some(1 | 6))
-        || s.read_bytes(views, 8)
-            .is_none_or(|v| v.chunks_exact(4).any(|w| w == [0; 4]))
+        || s.read_array::<8>(views)
+            .is_none_or(|v| v.as_chunks::<4>().0.contains(&[0; 4]))
     {
         return;
     }
@@ -4786,10 +4984,10 @@ unsafe extern "C" fn clut_source_hook(
     if !(0x3c24_b000..0x3c3c_0000).contains(&addr) {
         return;
     }
-    let Some(raw) = s.read_bytes(addr, 4) else {
+    let Some(raw) = s.read_array::<4>(addr) else {
         return;
     };
-    let grey = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let grey = u32::from_le_bytes(raw);
     let idx = (grey & 0xff) as usize;
     if grey != (idx as u32) * 0x0101_0101 || idx >= pal.len() {
         return;
@@ -4828,7 +5026,7 @@ unsafe extern "C" fn clut_fix_hook(
     }
     let r6 = s.ops.reg_read(reg::R6);
     let dst = r6.wrapping_add(4);
-    if dst < ROW_BUF || dst >= ROW_BUF + ROW_LEN {
+    if !(ROW_BUF..ROW_BUF + ROW_LEN).contains(&dst) {
         return;
     }
     let lr = s.ops.reg_read(reg::LR);
@@ -5011,7 +5209,7 @@ unsafe extern "C" fn tick_hook(_uc: CpuHandle, _address: u64, _size: u32, user_d
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .unwrap_or(0);
                 if let Some(addr) = addr {
-                    if f == sel || (sel > 0 && f % sel == 0) {
+                    if f == sel || (sel > 0 && f.is_multiple_of(sel)) {
                         let mut buf = [0u8; 0x40];
                         if s.ops.mem_read(addr, &mut buf).is_ok() {
                             let w: Vec<u32> = (0..0x40 / 4)
@@ -5172,15 +5370,15 @@ unsafe extern "C" fn tick_hook(_uc: CpuHandle, _address: u64, _size: u32, user_d
         }
         return;
     }
-    if s.wake_pending && s.read_bytes(0x200b7229, 1).is_some_and(|v| v[0] == 0) {
+    if s.wake_pending && s.read_array::<1>(0x200b7229) == Some([0]) {
         s.wake_pending = false;
         s.touch_work_pending = false;
     }
     if s.screen_frames >= 4 && !s.touch_queue.is_empty() && !s.touch_work_pending {
         if s.touch_debug {
             let return_pc = s
-                .read_bytes(0x2008_29e4, 4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .read_array::<4>(0x2008_29e4)
+                .map(u32::from_le_bytes)
                 .unwrap_or(0);
             eprintln!(
                 "[tick] inject work pointer=({},{},{}) seen={:?} stack_return_pc={:#010x}",
@@ -5190,7 +5388,9 @@ unsafe extern "C" fn tick_hook(_uc: CpuHandle, _address: u64, _size: u32, user_d
         s.touch_seen = Some(s.pointer);
         s.touch_work_pending = true;
         s.touch_saved = Some(s.read_regs());
-        let direct_parser = std::env::var_os("N67_TEST_DIRECT_PARSER").is_some();
+        static DIRECT_PARSER: OnceLock<bool> = OnceLock::new();
+        let direct_parser =
+            *DIRECT_PARSER.get_or_init(|| std::env::var_os("N67_TEST_DIRECT_PARSER").is_some());
         if direct_parser {
             // Call the touch parser directly instead of the work-function
             // dispatch chain (which never reached the parser in probing).
@@ -5216,7 +5416,7 @@ unsafe extern "C" fn tick_hook(_uc: CpuHandle, _address: u64, _size: u32, user_d
     s.idle_irq();
     let _ = s.write_reg_frame(address, &frame);
     s.ops.reg_write(reg::R0, 62);
-    s.ops.reg_write(reg::R1, address as u64);
+    s.ops.reg_write(reg::R1, address);
     s.ops.reg_write(reg::SP, 0x200829e8);
     s.ops.reg_write(reg::LR, 0xc504315);
     s.ops.reg_write(reg::IPSR, 62);
@@ -5320,7 +5520,7 @@ unsafe extern "C" fn flash_read(
     if offset == 12 {
         (16 << 9) | ((s.rx.len() as u64) << 4)
     } else if offset == 16 && !s.rx.is_empty() {
-        s.rx.remove(0) as u64
+        s.rx.pop_front().unwrap_or(0) as u64
     } else {
         s.flash.get(&offset).copied().unwrap_or(0)
     }
@@ -5342,13 +5542,13 @@ unsafe extern "C" fn flash_write(
         s.rx.clear();
         if value & 0xff == 159 {
             if value >> 13 == 6 {
-                s.rx.extend_from_slice(&[0xcc, 0x88, 0x66, 0x00, 0x11, 0x88]);
+                s.rx.extend([0xcc, 0x88, 0x66, 0x00, 0x11, 0x88]);
             } else {
-                s.rx.extend_from_slice(&[0xc8, 0x60, 0x18]);
+                s.rx.extend([0xc8, 0x60, 0x18]);
             }
         } else if value >> 8 != 0 {
             let count = ((value >> 8) & 31).min(16) as usize;
-            s.rx.extend(std::iter::repeat(0).take(count));
+            s.rx.extend(std::iter::repeat_n(0, count));
         }
     }
 }
@@ -5401,7 +5601,7 @@ unsafe extern "C" fn nand_read_mmio(
     if offset == 12 {
         (16 << 9) | ((s.fifo.len() as u64) << 4)
     } else if offset == 16 && !s.fifo.is_empty() {
-        s.fifo.remove(0) as u64
+        s.fifo.pop_front().unwrap_or(0) as u64
     } else {
         s.nand.get(&offset).copied().unwrap_or(0)
     }
@@ -5423,14 +5623,14 @@ unsafe extern "C" fn nand_write_mmio(
         if value & 0xff == 19 {
             s.page_reads += 1;
         }
-        s.last_transfer = Some(format!("{value:#x}"));
+        s.last_transfer = LastTransfer::Nand(value);
         s.fifo.clear();
         if value & 0xff == 159 {
             let id = s.firmware.profile.nand_id;
-            s.fifo.extend_from_slice(&[0xc8, id, 0xc8]);
+            s.fifo.extend([0xc8, id, 0xc8]);
         } else {
             let count = ((value >> 13) & 31).min(16) as usize;
-            s.fifo.extend(std::iter::repeat(0).take(count));
+            s.fifo.extend(std::iter::repeat_n(0, count));
         }
     }
 }
@@ -5561,7 +5761,7 @@ fn build_nand(root: &Path) -> Result<Vec<u8>, String> {
             .and_then(|parent| parents.get(parent))
             .copied()
             .ok_or_else(|| format!("missing NAND parent for {}", path.display()))?;
-        let mut header = vec![0u8; 512];
+        let mut header = [0u8; 512];
         header[0..4].copy_from_slice(&(if directory { 3u32 } else { 1u32 }).to_le_bytes());
         header[4..8].copy_from_slice(&parent.to_le_bytes());
         header[8..10].copy_from_slice(&0xffffu16.to_le_bytes());
@@ -5585,9 +5785,9 @@ fn build_nand(root: &Path) -> Result<Vec<u8>, String> {
         } else {
             let mut file =
                 fs::File::open(&path).map_err(|e| format!("open {}: {}", path.display(), e))?;
+            let mut buffer = [0u8; DATA];
             let mut chunk_index = 1u32;
             loop {
-                let mut buffer = vec![0u8; DATA];
                 let read = file
                     .read(&mut buffer)
                     .map_err(|e| format!("read {}: {}", path.display(), e))?;
@@ -5623,10 +5823,10 @@ fn collect_all_paths(root: &Path, output: &mut Vec<PathBuf>) -> Result<(), Strin
 
 fn nand_put(image: &mut Vec<u8>, oid: u32, data: &[u8], chunk: u32) -> Result<(), String> {
     let sequence = 0x1000u32 + (image.len() / (64 * PAGE)) as u32;
-    let mut page = vec![0xff; DATA];
     let count = data.len().min(DATA);
-    page[..count].copy_from_slice(&data[..count]);
-    image.extend_from_slice(&page);
+    image.reserve(PAGE);
+    image.extend_from_slice(&data[..count]);
+    image.extend(std::iter::repeat_n(0xffu8, DATA - count));
     image.extend_from_slice(&sequence.to_le_bytes());
     image.extend_from_slice(&oid.to_le_bytes());
     image.extend_from_slice(&chunk.to_le_bytes());
@@ -5770,12 +5970,12 @@ mod tests {
     #[test]
     fn snapshot_removes_alignment_without_shifting_rows() {
         let mut pixels = vec![0; 240 * 328 * 4];
-        for (y, row) in pixels.chunks_exact_mut(240 * 4).enumerate() {
+        for (y, row) in pixels.as_chunks_mut::<{ 240 * 4 }>().0.iter_mut().enumerate() {
             row[..230 * 4].fill((y % 255 + 1) as u8);
         }
         assert!(compact_snapshot(&mut pixels, 230, 240));
         assert_eq!(pixels.len(), 230 * 328 * 4);
-        for (y, row) in pixels.chunks_exact(230 * 4).enumerate() {
+        for (y, row) in pixels.as_chunks::<{ 230 * 4 }>().0.iter().enumerate() {
             assert!(row.iter().all(|&v| v == (y % 255 + 1) as u8));
         }
         assert!(!compact_snapshot(&mut pixels, 230, 229));
@@ -5893,6 +6093,21 @@ mod tests {
         assert!(frame[..half].iter().all(|v| *v == 4));
         assert!(frame[half..].iter().all(|v| *v == 5));
         assert!(lcd.accept(b + h, src + h, vec![6; half]).is_none());
+        assert!(lcd.accept_slice(b, src, &vec![7; half]).is_none());
+        let frame = lcd.accept_slice(b + h, src + h, &vec![8; half]).unwrap();
+        assert_eq!(frame.len(), super::FRAME_BYTES);
+        assert!(frame[..half].iter().all(|v| *v == 7));
+        assert!(frame[half..].iter().all(|v| *v == 8));
+    }
+
+    #[test]
+    fn psram_slice_borrows_all_four_aliases_and_rejects_out_of_range() {
+        let psram = vec![0x5au8; 64];
+        for alias in [0x1800_0000u64, 0x1c00_0000, 0x3800_0000, 0x3c00_0000] {
+            assert_eq!(super::psram_slice(&psram, alias + 8, 16), Some(&psram[8..24]));
+            assert_eq!(super::psram_slice(&psram, alias + 60, 8), None);
+        }
+        assert_eq!(super::psram_slice(&psram, 0x2000_0000, 4), None);
     }
     fn test_matrix() -> Vec<u8> {
         let mut bits = vec![0; 1 + (41usize * 41).div_ceil(8)];
@@ -5995,7 +6210,7 @@ mod tests {
             let p = super::pixel_rgb(&full, x, 21);
             if !(86..250).contains(&x) {
                 assert_eq!(p, [255; 3]);
-            } else if x < 114 || x >= 222 {
+            } else if !(114..222).contains(&x) {
                 assert_eq!(p, [0; 3]);
             }
         }

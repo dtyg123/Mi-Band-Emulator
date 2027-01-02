@@ -105,7 +105,29 @@ fn bar_and_popup_right_clicks_do_not_toggle_device_tools() {
     assert_eq!(ws.tabs[0].app.active_tool, None);
     egui::Popup::close_all(&ctx);
     ws.raw_input_hook(&ctx, &mut right_click(BAR + 50.));
-    assert!(ws.tabs[0].app.active_tool.is_some());
+    assert_eq!(ws.tabs[0].app.active_tool, None);
+
+    // Shortcuts and toolbar buttons still open panels, and device-area right-clicks never close them.
+    let mut shortcut = RawInput {
+        events: vec![Event::Key {
+            key: Key::F6, physical_key: None, pressed: true, repeat: false,
+            modifiers: Default::default(),
+        }],
+        ..Default::default()
+    };
+    ws.raw_input_hook(&ctx, &mut shortcut);
+    assert_eq!(ws.tabs[0].app.active_tool, Some(Tool::Connection));
+    ws.raw_input_hook(&ctx, &mut right_click(BAR + 50.));
+    assert_eq!(ws.tabs[0].app.active_tool, Some(Tool::Connection));
+
+    ws.tabs[0].app.active_tool = None;
+    render(&mut ws, &ctx, vec![]);
+    let power_btn = label_below_bar(&mut ws, &ctx, "电源");
+    render(&mut ws, &ctx, vec![Event::PointerMoved(power_btn), primary(power_btn, true)]);
+    render(&mut ws, &ctx, vec![primary(power_btn, false)]);
+    assert_eq!(ws.tabs[0].app.active_tool, Some(Tool::Power));
+    ws.raw_input_hook(&ctx, &mut right_click(BAR + 50.));
+    assert_eq!(ws.tabs[0].app.active_tool, Some(Tool::Power));
 }
 
 fn click(ws: &mut Workspace, ctx: &Context, x: f32, button: PointerButton) {

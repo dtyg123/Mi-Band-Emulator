@@ -31,8 +31,14 @@ pub fn with_sink<R>(sink: impl Fn(bool, &str) + 'static, run: impl FnOnce() -> R
 pub fn write(error: bool, args: fmt::Arguments<'_>) {
     let sink = SINK.try_with(|slot| slot.borrow().clone()).ok().flatten();
     if let Some(sink) = sink {
-        let message = args.to_string();
-        sink(error, &message);
+        let owned;
+        let message = if let Some(text) = args.as_str() {
+            text
+        } else {
+            owned = args.to_string();
+            &owned
+        };
+        sink(error, message);
         // A detached Windows GUI has no console. A redirected pipe can also
         // close while a firmware callback is running; neither should panic.
         if error {
@@ -53,7 +59,9 @@ mod tests {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::thread;
 
-    fn record() -> (Rc<RefCell<Vec<(bool, String)>>>, impl Fn(bool, &str) + 'static) {
+    type Recorded = Rc<RefCell<Vec<(bool, String)>>>;
+
+    fn record() -> (Recorded, impl Fn(bool, &str) + 'static) {
         let messages = Rc::new(RefCell::new(Vec::new()));
         let target = messages.clone();
         (messages, move |error: bool, message: &str| {

@@ -254,6 +254,11 @@ fn default_save_dir(root: &Path, exe: Option<&Path>) -> PathBuf {
 }
 
 impl Picker {
+    pub fn start_new_save(&mut self) {
+        self.view.start_new_save();
+        self.refresh();
+    }
+
     pub fn new(root: &Path, firmware: &n67_core::firmware::Firmware) -> (Self, Receiver<Request>) {
         let (len, crc) = firmware.id;
         let code = firmware.profile.code;
@@ -269,9 +274,12 @@ impl Picker {
 
     pub fn reset(&mut self) {
         self.pending = None;
-        self.view = Startup::new();
+        self.view.reset_keeping_mode();
         self.error = None;
         self.entries.clear();
+        if self.view.using_saves() {
+            self.refresh();
+        }
     }
 
     fn refresh(&mut self) {
@@ -520,6 +528,30 @@ mod tests {
         drop(request);
         assert!(!pending.exists());
         assert!(picker.library.lock_names().is_ok());
+    }
+
+    #[test]
+    fn picker_reset_preserves_mode_and_refreshes_saves_when_persistent() {
+        let temp = Temp::new();
+        let id = temp.add("甲", b"a");
+        let (mut picker, _) = Picker::new(&temp.0.0, &n67_core::firmware::N67.reference());
+        picker.library = Library(temp.0.0.clone());
+        picker.error = Some("旧错误".into());
+        picker.reset();
+        assert!(!picker.view.using_saves());
+        assert!(picker.entries.is_empty());
+        assert!(picker.error.is_none());
+
+        picker.start_new_save();
+        assert!(picker.view.using_saves());
+        assert_eq!(picker.entries.len(), 1);
+        picker.entries.clear();
+        picker.error = Some("旧错误".into());
+        picker.reset();
+        assert!(picker.view.using_saves());
+        assert!(picker.error.is_none());
+        assert_eq!(picker.entries.len(), 1);
+        assert_eq!(picker.entries[0].id, id);
     }
 
     #[test]

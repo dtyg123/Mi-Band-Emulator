@@ -250,15 +250,17 @@ pub(super) struct Dispatcher {
 
 impl Dispatcher {
     pub fn new() -> Self {
-        Self {
-            slots: vec![Block::default(); SLOTS].into_boxed_slice(),
-            populated: false,
-        }
+        Self::default()
+    }
+
+    pub fn release(&mut self) {
+        self.slots = Box::default();
+        self.populated = false;
     }
 
     pub fn invalidate(&mut self) {
         // Board setup installs many mappings and hooks before the first slice.
-        if !std::mem::take(&mut self.populated) {
+        if !std::mem::take(&mut self.populated) || self.slots.is_empty() {
             return;
         }
         for slot in &mut self.slots {
@@ -267,6 +269,9 @@ impl Dispatcher {
     }
 
     pub fn execute(&mut self, cpu: &mut Cpu, count: usize, mut budget: usize) -> Result<(), i32> {
+        if self.slots.is_empty() {
+            self.slots = vec![Block::default(); SLOTS].into_boxed_slice();
+        }
         self.populated = true;
         let bus = cpu.bus.clone();
         let mut left = if count == 0 { usize::MAX } else { count };

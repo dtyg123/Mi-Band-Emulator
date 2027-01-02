@@ -16,13 +16,13 @@ unsafe extern "C" fn transform(_: CpuHandle, _: u64, _: u32, data: *mut c_void) 
     if lr != 0xc24f49d || s.ops.reg_read(reg::R3) != FRAME_WIDTH as u64 {
         return;
     }
-    let Some(args) = s.read_bytes(s.ops.reg_read(reg::SP), 24) else { return };
+    let Some(args) = s.read_array::<24>(s.ops.reg_read(reg::SP)) else { return };
     let arg = |n: usize| u32::from_le_bytes(args[n..n + 4].try_into().unwrap()) as u64;
     if arg(0) != FRAME_HEIGHT as u64 || arg(4) != FRAME_WIDTH as u64 || arg(12) != 4 {
         return;
     }
-    let Some(desc) = s.read_bytes(arg(8), 21) else { return };
-    let Some(area) = s.read_bytes(s.ops.reg_read(reg::R1), 8) else { return };
+    let Some(desc) = s.read_array::<21>(arg(8)) else { return };
+    let Some(area) = s.read_array::<8>(s.ops.reg_read(reg::R1)) else { return };
     let word = |buf: &[u8], n| u16::from_le_bytes([buf[n], buf[n + 1]]) as usize;
     let zoom = word(&desc, 2);
     let (px, py) = (word(&desc, 4), word(&desc, 6));
@@ -128,7 +128,7 @@ mod tests {
             let mut rgba = vec![0x42; (w * h * 4) as usize];
             let mut mask = Vec::new();
             let inverse = 65536 / zoom;
-            for (n, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+            for (n, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let sx = (x + n as i32 % w - px) * inverse + px * 256;
                 let sy = (y + n as i32 / w - py) * inverse + py * 256;
                 mask.push(sample(&image, sx, sy, pixel));

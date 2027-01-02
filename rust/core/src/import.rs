@@ -20,7 +20,7 @@ pub fn p67_ap(ap: &[u8]) -> bool {
 
 fn zip_file(archive: &mut zip::ZipArchive<fs::File>, name: &str, limit: u64) -> Result<Vec<u8>, String> {
     let file = archive.by_name(name).map_err(|_| format!("固件包缺少 {name}"))?;
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(file.size().min(limit) as usize);
     file.take(limit + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
     if data.len() as u64 > limit { return Err(format!("{name} 文件过大")); }
     Ok(data)
@@ -289,17 +289,20 @@ pub fn prepare(
     if !file.is_file() || !is_system_file(file) {
         return Err(format!("请指定存在的 .bin 或 .zip 文件：{}", file.display()));
     }
-    let mut data = Vec::new();
     const MAX: u64 = 128 * 1024 * 1024;
     let input = fs::File::open(file).map_err(|e| e.to_string())?;
     let mut archive = None;
-    if zip {
+    let data = if zip {
         let mut z = zip::ZipArchive::new(input).map_err(|e| e.to_string())?;
-        data = zip_file(&mut z, "vela_ap.bin", MAX)?;
+        let bytes = zip_file(&mut z, "vela_ap.bin", MAX)?;
         archive = Some(z);
+        bytes
     } else {
-        input.take(MAX + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
-    }
+        let cap = input.metadata().ok().map_or(0, |m| m.len().min(MAX) as usize);
+        let mut bytes = Vec::with_capacity(cap);
+        input.take(MAX + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        bytes
+    };
     if data.len() as u64 > MAX {
         return Err("BIN 文件超过 128 MiB".into());
     }
@@ -316,6 +319,7 @@ pub fn prepare(
         fs::create_dir(&dir).map_err(|e| e.to_string())?;
         let temp = Session(dir);
         extract::unpack(&data, &temp.0, true)?;
+        drop(data);
         system = temp.0.join("system");
         let bytes = fs::read(temp.0.join(AP)).map_err(|e| format!("无法提取 vela_ap.bin：{e}"))?;
         session = Some(temp);
