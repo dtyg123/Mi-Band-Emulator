@@ -1,4 +1,4 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
   - name: 贡献指南
     url: https://github.com/dtyg123/Mi-Band-Emulator/blob/main/CONTRIBUTING.md
