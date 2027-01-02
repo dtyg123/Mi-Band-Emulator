@@ -279,9 +279,9 @@ jobs:
           merge-multiple: true
           skip-decompress: true
 
-      # 规则（仿 opencode-rune）：
-      # - 测试版：每次代码合入 main 自动发布 v0.0.0-dev-<运行编号> 预发行版，编号全局递增；
+      # 规则：
       # - 正式版：rust/desktop/Cargo.toml 的 version 对应的 v 标签不存在时发布 v<version>；
+      # - 测试版：距上一个 tag 每累计 100 个提交，自动发布 v0.0.0-dev-<运行编号> 预发行版；
       # - 推送 v* 标签时直接使用该标签发正式版。
       - name: Determine release target
         id: target
@@ -293,16 +293,27 @@ jobs:
             exit 0
           fi
           version="$(grep -m1 '^version' rust/desktop/Cargo.toml | cut -d'"' -f2)"
-          if [[ -n "$(git tag -l "v$version")" ]]; then
-            tag="v0.0.0-dev-$GITHUB_RUN_NUMBER"
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            tag="v$version"
+          if [[ -z "$(git tag -l "v$version")" ]]; then
+            echo "tag=v$version" >> "$GITHUB_OUTPUT"
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          last_tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          if [[ -n "$last_tag" ]]; then
+            count="$(git rev-list "$last_tag"..HEAD --count)"
+          else
+            count="$(git rev-list HEAD --count)"
+          fi
+          echo "commits_since_release=$count" >> "$GITHUB_OUTPUT"
+          if (( count < 100 )); then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "tag=v0.0.0-dev-$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "prerelease=true" >> "$GITHUB_OUTPUT"
 
       - name: Create release and upload artifacts
+        if: steps.target.outputs.skip != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.target.outputs.tag }}
@@ -314,7 +325,7 @@ jobs:
             Windows x64 直接运行 EXE。Linux x64 和 macOS ARM64 下载可执行文件后，先用 `chmod +x 文件名` 赋予执行权限。Android ARM64 的 APK 需要维护者签名后才能安装。
             首次使用请自行准备 N67CN 3.1.175 完整系统 .bin。
             更新内容、本次发版贡献者、新贡献者与完整变更列表（Full Changelog）由 GitHub 自动生成于下方。
-            `v0.0.0-dev-N` 为自动发布的测试版（预发行），每次代码合入 main 都会递增编号发布；将 `rust/desktop/Cargo.toml` 的 `version` 提升为新号并推送到 main，即自动发布正式版。
+            `v0.0.0-dev-N` 为自动发布的测试版（预发行），距上一个发版每累计 100 个提交发布一次；将 `rust/desktop/Cargo.toml` 的 `version` 提升为新号并推送到 main，即自动发布正式版。
           files: |
             release-assets/mi-band-emulator-windows-x64.exe
             release-assets/mi-band-emulator-linux-x64
