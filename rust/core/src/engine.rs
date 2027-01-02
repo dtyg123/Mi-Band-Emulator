@@ -5510,10 +5510,7 @@ fn load_nor(firmware_path: &Path, firmware: &[u8], board: Board) -> Result<Box<[
         .map(|(range, _)| range.end)
         .max()
         .unwrap_or(0);
-    let resident = extent
-        .next_multiple_of(BUS_PAGE)
-        .min(NOR_SIZE)
-        .max(BUS_PAGE);
+    let resident = extent.next_multiple_of(BUS_PAGE).clamp(BUS_PAGE, NOR_SIZE);
     let mut nor = vec![0xffu8; resident].into_boxed_slice();
     for (range, raw) in placements {
         nor[range.clone()].copy_from_slice(&raw[..range.len()]);

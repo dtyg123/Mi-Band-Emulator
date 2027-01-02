@@ -2,6 +2,7 @@
 //! selecting or hovering never shifts a close target under the pointer.
 use super::*;
 use egui::{pos2, CornerRadius, FontId, PointerButton, Popup, Response, Stroke};
+use std::fmt::Write as _;
 
 const MAX_WIDTH: f32 = 180.;
 const MIN_WIDTH: f32 = 104.;
@@ -9,6 +10,87 @@ const GAP: f32 = 2.;
 const ARROW: f32 = 24.;
 const ACTIVE: Color32 = Color32::from_rgb(39, 50, 65);
 const TEXT: Color32 = Color32::from_rgb(202, 211, 223);
+
+/// Cached text and colours for one tab slot, indexed like `tabs`. Rebuilt only
+/// when the tab's visible state changes, so painting a frame copies strings
+/// instead of formatting them and never locks the frame.
+#[derive(Default)]
+struct TabCache {
+    valid: bool,
+    id: u64,
+    code: &'static str,
+    version: String,
+    name: Option<String>,
+    failure: bool,
+    closing: bool,
+    pending: bool,
+    in_session: bool,
+    off: bool,
+    /// "手环 1 · 运动"
+    state: String,
+    /// "N67CN 3.1.175 · 手环 1 · 运动"
+    label: String,
+    /// "N67CN 3.1.175"
+    title: String,
+    /// "N67CN #1"
+    short_title: String,
+    dot: Color32,
+}
+
+impl TabCache {
+    fn update(&mut self, tab: &Tab) {
+        let failure = tab.failure.is_some();
+        let closing = tab.app.closing;
+        let pending = tab.pending();
+        let in_session = tab.app.in_session;
+        let id = tab.app.hub.id;
+        let name = tab.app.save_name.as_deref();
+        let fw = &tab.project.firmware;
+        let off = tab.app.hub.power_off();
+        if self.valid
+            && self.id == id
+            && self.code == fw.profile.code
+            && self.version == fw.version
+            && self.name.as_deref() == name
+            && self.failure == failure
+            && self.closing == closing
+            && self.pending == pending
+            && self.in_session == in_session
+            && self.off == off
+        {
+            return;
+        }
+        self.valid = true;
+        self.id = id;
+        self.code = fw.profile.code;
+        self.version.clear();
+        self.version.push_str(&fw.version);
+        self.name = name.map(str::to_owned);
+        self.failure = failure;
+        self.closing = closing;
+        self.pending = pending;
+        self.in_session = in_session;
+        self.off = off;
+        let summary = state_text(failure, closing, pending, in_session, off, name);
+        self.state.clear();
+        let _ = write!(self.state, "手环 {id} · {summary}");
+        self.title.clear();
+        let _ = write!(self.title, "{} {}", fw.profile.code, fw.version);
+        self.short_title.clear();
+        let _ = write!(self.short_title, "{} #{id}", fw.profile.code);
+        self.label.clear();
+        let _ = write!(self.label, "{} {} · {}", fw.profile.code, fw.version, self.state);
+        self.dot = if failure {
+            Color32::LIGHT_RED
+        } else if pending || closing {
+            Color32::from_rgb(247, 190, 97)
+        } else if in_session && !off {
+            Color32::from_rgb(74, 210, 163)
+        } else {
+            Color32::from_rgb(142, 158, 178)
+        };
+    }
+}
 
 #[derive(Default)]
 pub(super) struct TabBar {
@@ -18,6 +100,7 @@ pub(super) struct TabBar {
     grab_offset: f32,
     next_scroll: f64,
     wheel: f32,
+    caches: Vec<TabCache>,
 }
 
 impl TabBar {
@@ -95,9 +178,16 @@ impl TabBar {
             action = Some(Action::Add);
         }
 
+        // Refresh the per-tab display cache once; the loop below only reads it.
+        self.caches.resize_with(tabs.len(), TabCache::default);
+        for (cache, tab) in self.caches.iter_mut().zip(tabs) {
+            cache.update(tab);
+        }
+
         let mut floating = None;
         for i in self.first..self.first + self.visible {
             let tab = &tabs[i];
+            let cache = &self.caches[i];
             let id = bar.scope_id().with(("device", tab.app.hub.id));
             let x = start + (i - self.first) as f32 * stride;
             let r = Rect::from_min_size(pos2(x, rect.top() + 5.), vec2(width, BAR - 5.));
@@ -105,7 +195,7 @@ impl TabBar {
             body.set_right(r.right() - 30.);
             let response = bar.interact(body, id, Sense::click_and_drag());
             let close = bar.interact(Rect::from_min_max(body.right_top(), r.max), id.with("close"), Sense::click());
-            let enabled = !tab.app.closing && !tab.pending();
+            let enabled = !cache.closing && !cache.pending;
             if enabled && (close.clicked() || close.middle_clicked() || response.middle_clicked()) {
                 action = Some(Action::Close(i));
             } else if response.clicked() || (response.is_pointer_button_down_on() && bar.input(|s| s.pointer.primary_pressed())) {
@@ -152,20 +242,20 @@ impl TabBar {
                     bar.ctx().request_repaint_after(Duration::from_millis(60));
                 }
                 if target != i { action = Some(Action::Move(i, target)); }
-                floating = Some((tab, r.translate(vec2(drag_x - x, -2.))));
+                floating = Some((i, r.translate(vec2(drag_x - x, -2.))));
             } else {
-                paint(&bar, tab, r, i == active, hovered, close.hovered() && enabled);
-                response.on_hover_text(tab.label());
+                paint(&bar, cache, r, i == active, hovered, close.hovered() && enabled);
+                response.on_hover_text(cache.label.as_str());
                 close.on_hover_text(if !enabled { "请等待手环完成当前操作" }
                     else if i == active { "关闭手环  Ctrl+W" } else { "关闭手环" });
             }
         }
-        if let Some((tab, r)) = floating { paint(&bar, tab, r, true, true, false); }
+        if let Some((i, r)) = floating { paint(&bar, &self.caches[i], r, true, true, false); }
         action
     }
 }
 
-fn paint(ui: &Ui, tab: &Tab, rect: Rect, selected: bool, hovered: bool, close_hovered: bool) {
+fn paint(ui: &Ui, tab: &TabCache, rect: Rect, selected: bool, hovered: bool, close_hovered: bool) {
     let p = ui.painter();
     let y = rect.center().y - 1.;
     if selected {
@@ -176,30 +266,25 @@ fn paint(ui: &Ui, tab: &Tab, rect: Rect, selected: bool, hovered: bool, close_ho
     } else {
         p.vline(rect.right(), y-9. ..= y+9., Stroke::new(1., Color32::from_gray(58)));
     }
-    let dot = if tab.failure.is_some() { Color32::LIGHT_RED }
-        else if tab.pending() || tab.app.closing { Color32::from_rgb(247, 190, 97) }
-        else if tab.app.in_session && tab.app.hub.frame.lock().unwrap().power != PowerState::Off { Color32::from_rgb(74, 210, 163) }
-        else { Color32::from_rgb(142, 158, 178) };
-    p.circle_filled(pos2(rect.left() + 13., y), 3.5, dot);
+    p.circle_filled(pos2(rect.left() + 13., y), 3.5, tab.dot);
     let color = if selected { Color32::WHITE } else { TEXT };
-    let fw = &tab.project.firmware;
     let width = (rect.width() - 50.).max(0.);
-    let line = |label, size, center, tint| {
+    let line = |label: String, size, center, tint| {
         let mut job = egui::text::LayoutJob::simple_singleline(label, FontId::proportional(size), tint);
         job.wrap = egui::text::TextWrapping::truncate_at_width(width);
         let text = p.layout_job(job);
         p.galley(pos2(rect.left() + 21., center - text.size().y / 2.), text, tint);
     };
     if width < 102. {
-        line(format!("{} #{}", fw.profile.code, tab.app.hub.id), 11., y - 8., color);
-        line(fw.version.clone(), 11., y + 8., TEXT);
+        line(tab.short_title.clone(), 11., y - 8., color);
+        line(tab.version.clone(), 11., y + 8., TEXT);
     } else {
-        line(format!("{} {}", fw.profile.code, fw.version), 13., y - 8., color);
-        line(tab.state_label(), 11., y + 8., TEXT);
+        line(tab.title.clone(), 13., y - 8., color);
+        line(tab.state.clone(), 11., y + 8., TEXT);
     }
     let c = pos2(rect.right() - 16., y);
     if close_hovered { p.circle_filled(c, 10., Color32::from_white_alpha(35)); }
-    let stroke = Stroke::new(1.5, if tab.pending() || tab.app.closing { Color32::DARK_GRAY } else { color });
+    let stroke = Stroke::new(1.5, if tab.pending || tab.closing { Color32::DARK_GRAY } else { color });
     for d in [vec2(3.6, 3.6), vec2(3.6, -3.6)] { p.line_segment([c - d, c + d], stroke); }
 }
 

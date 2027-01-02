@@ -14,8 +14,8 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -123,7 +123,6 @@ struct CompanionFeedback {
 struct SaveFeedback {
     last: Option<Result<String, String>>,
     close_error: Option<String>,
-    returned: bool,
 }
 
 /// Shared handles connecting the engine and GUI threads.
@@ -135,11 +134,16 @@ pub struct GuiHub {
     events: mpsc::Sender<GuiEvent>,
     close_requested: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
+    returned: Arc<AtomicBool>,
+    /// Mirrors `FrameBuf::power == PowerState::Off` for lock-free tab painting.
+    power_off: Arc<AtomicBool>,
     feedback: Arc<Mutex<CompanionFeedback>>,
     install: Arc<Mutex<InstallStatus>>,
     file_error: Arc<Mutex<Option<String>>>,
     saves: Arc<Mutex<SaveFeedback>>,
-    repaint_ctx: Arc<Mutex<Option<Context>>>,
+    /// Bumped whenever `saves.last` changes so the sidebar can skip the lock.
+    save_seq: Arc<AtomicU64>,
+    repaint_ctx: Arc<OnceLock<Context>>,
 }
 
 impl GuiHub {
@@ -162,11 +166,14 @@ impl GuiHub {
                 events,
                 close_requested: Arc::new(AtomicBool::new(false)),
                 visible: Arc::new(AtomicBool::new(true)),
+                returned: Arc::new(AtomicBool::new(false)),
+                power_off: Arc::new(AtomicBool::new(false)),
                 feedback: Arc::default(),
                 install: Arc::default(),
                 file_error: Arc::default(),
                 saves: Arc::default(),
-                repaint_ctx: Arc::new(Mutex::new(None)),
+                save_seq: Arc::default(),
+                repaint_ctx: Arc::new(OnceLock::new()),
             },
             receiver,
         )
@@ -217,14 +224,17 @@ impl GuiHub {
 
     pub fn reset_session(&self) {
         *self.frame.lock().unwrap() = FrameBuf::default();
+        self.power_off.store(false, Ordering::Relaxed);
         *self.feedback.lock().unwrap() = CompanionFeedback::default();
         *self.install.lock().unwrap() = InstallStatus::Idle;
         self.file_error.lock().unwrap().take();
         *self.saves.lock().unwrap() = SaveFeedback::default();
+        self.save_seq.fetch_add(1, Ordering::Release);
+        self.returned.store(false, Ordering::Release);
     }
 
     pub fn return_to_launcher(&self) {
-        self.saves.lock().unwrap().returned = true;
+        self.returned.store(true, Ordering::Release);
         self.request_repaint();
     }
 
@@ -234,6 +244,7 @@ impl GuiHub {
             Err(reason) => eprintln!("[save] 保存失败：{reason}"),
         }
         self.saves.lock().unwrap().last = Some(result);
+        self.save_seq.fetch_add(1, Ordering::Release);
         self.request_repaint();
     }
 
@@ -259,6 +270,7 @@ impl GuiHub {
                 *install = InstallStatus::Failed("安装已被关机或重启中断，请重试".into());
             }
         }
+        self.power_off.store(power == PowerState::Off, Ordering::Relaxed);
         drop(frame);
         self.request_repaint();
     }
@@ -330,21 +342,18 @@ impl GuiHub {
         self.visible.load(Ordering::Relaxed)
     }
 
+    /// Lock-free view of `FrameBuf::power == PowerState::Off` for display text.
+    pub(super) fn power_off(&self) -> bool {
+        self.power_off.load(Ordering::Relaxed)
+    }
+
     fn set_repaint_ctx(&self, ctx: Context) {
-        let mut slot = self
-            .repaint_ctx
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *slot = Some(ctx);
+        // Each hub belongs to one tab and keeps the first context it receives.
+        let _ = self.repaint_ctx.set(ctx);
     }
 
     fn request_repaint(&self) {
-        let ctx = self
-            .repaint_ctx
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(ctx) = ctx {
+        if let Some(ctx) = self.repaint_ctx.get() {
             ctx.request_repaint();
         }
     }
@@ -393,6 +402,8 @@ pub(super) fn action(ui: &mut Ui, label: &str) -> bool {
 
 struct SimulatorApp {
     firmware: Firmware,
+    /// Cached `firmware.to_string()` for the sidebar hover text.
+    firmware_text: String,
     picker: Option<crate::saves::Picker>,
     in_session: bool,
     save_name: Option<String>,
@@ -417,8 +428,19 @@ struct SimulatorApp {
     press_origin: Option<(i32, i32)>,
     last_tap: Option<Instant>,
     last_touch: Option<(i32, i32)>,
+    // Sidebar save notice, refreshed only when the hub reports a new status.
+    save_notice: SaveNotice,
     // raw_input_hook runs before ui(), so reuse the last laid-out display rect.
     current_screen_rect: Rect,
+}
+
+/// Last rendered save status. Cached so steady frames neither lock nor clone.
+#[derive(Default)]
+struct SaveNotice {
+    seq: Option<u64>,
+    message: String,
+    color: Color32,
+    reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,6 +453,7 @@ enum PointerAction {
 
 impl SimulatorApp {
     fn new(hub: GuiHub, firmware: Firmware) -> Self {
+        let firmware_text = firmware.to_string();
         Self {
             picker: None,
             in_session: false,
@@ -441,6 +464,7 @@ impl SimulatorApp {
             cleared_at: 0,
             active_tool: Some(tools(firmware.support())[0].0),
             firmware,
+            firmware_text,
             companion: Default::default(),
             device: Default::default(),
             installer: Default::default(),
@@ -458,10 +482,38 @@ impl SimulatorApp {
             press_origin: None,
             last_tap: None,
             last_touch: None,
+            save_notice: SaveNotice::default(),
             current_screen_rect: Rect::from_min_size(
                 Pos2::ZERO,
                 Vec2::new(DEFAULT_WINDOW_W, DEFAULT_WINDOW_H),
             ),
+        }
+    }
+
+    /// Pulls the save status into the sidebar cache only when it changed.
+    fn refresh_save_notice(&mut self) {
+        let seq = self.hub.save_seq.load(Ordering::Acquire);
+        if self.save_notice.seq == Some(seq) { return; }
+        self.save_notice.seq = Some(seq);
+        let last = self.hub.saves.lock().unwrap().last.clone();
+        match last {
+            Some(Ok(message)) => {
+                self.save_notice.message = message;
+                self.save_notice.color = Color32::LIGHT_GREEN;
+                self.save_notice.reason = None;
+            }
+            Some(Err(reason)) => {
+                self.save_notice.message.clear();
+                self.save_notice.message.push_str("保存失败 · 查看原因");
+                self.save_notice.color = Color32::LIGHT_RED;
+                self.save_notice.reason = Some(reason);
+            }
+            None => {
+                self.save_notice.message.clear();
+                self.save_notice.message.push_str("自动保存");
+                self.save_notice.color = Color32::LIGHT_BLUE;
+                self.save_notice.reason = None;
+            }
         }
     }
 
@@ -476,7 +528,7 @@ impl SimulatorApp {
     fn sync_session(&mut self) {
         if self.picker.is_none() { return; }
         if self.in_session {
-            if !std::mem::take(&mut self.hub.saves.lock().unwrap().returned) { return; }
+            if !self.hub.returned.swap(false, Ordering::AcqRel) { return; }
             // Release session-only UI state, including package previews, old
             // textures and pointer gestures, before showing the next device.
             let mut app = Self::new(self.hub.clone(), self.firmware.clone());
@@ -540,11 +592,8 @@ impl SimulatorApp {
         self.pending_drag_frame = false;
         self.boot_fade = None;
         if self.firmware.profile.board == Board::P67 || self.power != PowerState::Running { return; }
-        self.boot_fade = (std::env::var("N67_BOOT_FADE").as_deref() != Ok("0")).then(|| {
-            let mut fade = BootFade::new();
-            fade.sequence = BootSequence::load(&self.startup);
-            fade
-        });
+        // The startup sequence is loaded only once a boot logo actually arrives.
+        self.boot_fade = (std::env::var("N67_BOOT_FADE").as_deref() != Ok("0")).then(BootFade::new);
     }
 
     fn send_touch(&self, point: (i32, i32), event: u8) -> bool {
@@ -578,6 +627,7 @@ impl SimulatorApp {
 
     fn layout_window(&mut self, ui: &mut Ui) {
         use egui::{Align, Layout, UiBuilder};
+        self.refresh_save_notice();
         let bounds = ui.max_rect();
         let split = bounds.right() - TOOLBAR_W.min(bounds.width() * 0.6);
         let band = Rect::from_min_max(bounds.min, Pos2::new(split, bounds.bottom()));
@@ -605,19 +655,20 @@ impl SimulatorApp {
                     ui.label(RichText::new(if self.save_name.is_some() { "模拟器工具" } else { "临时启动 · 不保存" }).size(17.));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(self.firmware.profile.code).color(Color32::from_gray(155)))
-                            .on_hover_text(self.firmware.to_string());
+                            .on_hover_text(self.firmware_text.as_str());
                     });
                 });
                 if let Some(name) = &self.save_name {
-                    let last = self.hub.saves.lock().unwrap().last.clone();
+                    let notice = &self.save_notice;
                     ui.horizontal(|ui| {
-                        let (message, color) = match &last {
-                            Some(Ok(msg)) => (msg.as_str(), Color32::LIGHT_GREEN),
-                            Some(Err(_)) => ("保存失败 · 查看原因", Color32::LIGHT_RED),
-                            None => ("自动保存", Color32::LIGHT_BLUE),
-                        };
-                        let label = ui.label(RichText::new(message).size(12.).color(color));
-                        if let Some(Err(reason)) = last { label.on_hover_text(reason); }
+                        let label = ui.label(
+                            RichText::new(notice.message.as_str())
+                                .size(12.)
+                                .color(notice.color),
+                        );
+                        if let Some(reason) = &notice.reason {
+                            label.on_hover_text(reason.as_str());
+                        }
                         ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
                     });
                 }
@@ -903,7 +954,7 @@ impl App for SimulatorApp {
             // texture. Neither is a valid base for a partial screen upload.
             let plain = self.boot_fade.is_none() && self.scroll.is_none();
             if let Some(fade) = &mut self.boot_fade {
-                if !fade.retarget(&bgr) {
+                if !fade.retarget(&bgr, &self.startup) {
                     if self.trace {
                         crate::logged(&self.hub.log, || eprintln!(
                             "[boot-fade] updates={} active_ms={}",
@@ -1062,6 +1113,9 @@ impl BootSequence {
 // first other screen permanently disables blending, including for all text.
 struct BootFade {
     sequence: Option<BootSequence>,
+    /// Set once the startup directory was consulted, so failed or skipped
+    /// loads never repeat file I/O for later logos.
+    loaded: bool,
     playing: bool,
     current: Vec<u8>,
     from: Vec<u8>,
@@ -1078,6 +1132,7 @@ impl BootFade {
         let now = Instant::now();
         Self {
             sequence: None,
+            loaded: false,
             playing: false,
             current: Vec::new(),
             from: Vec::new(),
@@ -1118,10 +1173,18 @@ impl BootFade {
         (5000..=10000).contains(&lit).then_some(peak)
     }
 
-    fn retarget(&mut self, pixels: &[u8]) -> bool {
+    fn retarget(&mut self, pixels: &[u8], startup: &std::path::Path) -> bool {
         let Some(peak) = Self::logo_peak(pixels) else {
             return false;
         };
+        if !self.loaded {
+            // Only a session that actually shows the boot mark reads the
+            // startup frames; other screens stay on the cheap dim fade.
+            self.loaded = true;
+            if self.sequence.is_none() {
+                self.sequence = BootSequence::load(startup);
+            }
+        }
         self.ensure_buffers();
         if let Some(sequence) = &self.sequence {
             if sequence
@@ -1344,8 +1407,9 @@ mod tests {
     #[test]
     #[ignore = "requires guest/system/image/startup from N67CN 3.1.175"]
     fn boot_sequence_ignores_guest_bursts_and_yields_to_ui() {
+        let startup = std::path::Path::new("../../guest/system/image/startup");
         let mut fade = BootFade::new();
-        fade.sequence = BootSequence::load(std::path::Path::new("../../guest/system/image/startup"));
+        fade.sequence = BootSequence::load(startup);
         let mut image = vec![0; FRAME_BYTES];
         let mut clock = None;
         for index in 1..=24 {
@@ -1359,7 +1423,7 @@ mod tests {
                     pixel.fill(value);
                 }
             }
-            assert!(fade.retarget(&image));
+            assert!(fade.retarget(&image, startup));
             assert_eq!(fade.start, *clock.get_or_insert(fade.start));
         }
         fade.start -= Duration::from_millis(2000);
@@ -1369,17 +1433,18 @@ mod tests {
         fade.start -= Duration::from_secs(5);
         assert!(fade.advance(&image));
         image[0] = 255;
-        assert!(!fade.retarget(&image));
+        assert!(!fade.retarget(&image, startup));
     }
 
     #[test]
     fn fade_stops_on_ui_and_finishes_exactly() {
+        let startup = std::path::Path::new(".");
         let mut f = BootFade::new();
         let mut image = vec![0; FRAME_BYTES];
         for y in 190..280 {
             image[y * ROW + 120 * 3..y * ROW + 210 * 3].fill(175);
         }
-        assert!(f.retarget(&image));
+        assert!(f.retarget(&image, startup));
         f.start -= Duration::from_secs(1);
         f.advance(&image);
         assert!(f.current != image && f.running);
@@ -1388,7 +1453,7 @@ mod tests {
         assert_eq!(f.current, image);
         assert!(!f.running);
         image[0] = 255;
-        assert!(!f.retarget(&image));
+        assert!(!f.retarget(&image, startup));
     }
 
     #[test]

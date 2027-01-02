@@ -1,10 +1,10 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
-use eframe::egui::{self, Color32, ScrollArea, TextStyle, Ui};
+use eframe::egui::{self, Color32, FontFamily, FontId, Galley, ScrollArea, TextStyle, Ui};
 
 const SIMULATOR_ROWS: usize = 160;
 const FIRMWARE_ROWS: usize = 480;
@@ -18,14 +18,103 @@ const REFRESH_INTERVAL: Duration = Duration::from_millis(80);
 #[derive(Clone, Default)]
 pub(crate) struct LogBuffer(Arc<Mutex<History>>);
 
-#[derive(Default)]
 struct History {
-    simulator: VecDeque<Row>,
-    simulator_bytes: usize,
-    firmware: VecDeque<Row>,
-    firmware_bytes: usize,
+    simulator: Queue,
+    firmware: Queue,
     input: FirmwareInput,
     next_sequence: u64,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            simulator: Queue::new(SIMULATOR_ROWS),
+            firmware: Queue::new(FIRMWARE_ROWS),
+            input: FirmwareInput::default(),
+            next_sequence: 0,
+        }
+    }
+}
+
+/// One bounded log stream: row cap plus a byte budget shared by its rows.
+struct Queue {
+    rows: VecDeque<Row>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl Queue {
+    fn new(limit: usize) -> Self {
+        Self {
+            rows: VecDeque::new(),
+            bytes: 0,
+            limit,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Row> {
+        self.rows.iter()
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.bytes = 0;
+    }
+
+    fn push(&mut self, kind: Kind, bytes: &[u8], already_clipped: bool, next_sequence: &mut u64) {
+        let clipped = already_clipped || bytes.len() > LINE_BYTES;
+        let mut bytes = &bytes[..bytes.len().min(LINE_BYTES)];
+        if clipped {
+            // Only the final UTF-8 code point may have been split by the limit.
+            let tail = bytes.len().saturating_sub(4);
+            if let Some(start) = bytes[tail..].iter().rposition(|byte| *byte & 0xc0 != 0x80) {
+                let start = tail + start;
+                if std::str::from_utf8(&bytes[start..])
+                    .is_err_and(|error| error.error_len().is_none())
+                {
+                    bytes = &bytes[..start];
+                }
+            }
+        }
+
+        let message = String::from_utf8_lossy(bytes);
+        let prefix = kind.prefix();
+        let mut text =
+            String::with_capacity(prefix.len() + message.len() + if clipped { 3 } else { 0 });
+        text.push_str(prefix);
+        if message.chars().any(|c| c != '\t' && c.is_control()) {
+            text.extend(message.chars().map(|c| {
+                if c != '\t' && c.is_control() {
+                    '�'
+                } else {
+                    c
+                }
+            }));
+        } else {
+            text.push_str(&message);
+        }
+        if clipped {
+            text.push('…');
+        }
+
+        let size = text.len();
+        while !self.rows.is_empty() && (self.rows.len() >= self.limit || self.bytes + size > HISTORY_BYTES)
+        {
+            let Some(old) = self.rows.pop_front() else { break };
+            self.bytes = self.bytes.saturating_sub(old.text.len());
+        }
+        self.rows.push_back(Row {
+            sequence: *next_sequence,
+            kind,
+            text: Arc::new(text),
+        });
+        self.bytes += size;
+        *next_sequence += 1;
+    }
 }
 
 #[derive(Default)]
@@ -100,21 +189,12 @@ impl LogBuffer {
         let mut history = self.lock();
         let History {
             simulator,
-            simulator_bytes,
             next_sequence,
             ..
         } = &mut *history;
         for part in text.as_bytes().split_inclusive(is_line_break) {
             if let Some((bytes, _)) = line_part(part, &mut after_cr) {
-                store(
-                    simulator,
-                    simulator_bytes,
-                    SIMULATOR_ROWS,
-                    next_sequence,
-                    kind,
-                    bytes,
-                    false,
-                );
+                simulator.push(kind, bytes, false, next_sequence);
             }
         }
     }
@@ -127,7 +207,6 @@ impl LogBuffer {
         let mut history = self.lock();
         let History {
             firmware,
-            firmware_bytes,
             input,
             next_sequence,
             ..
@@ -138,30 +217,14 @@ impl LogBuffer {
             };
             if finished && input.pending.is_empty() && !input.clipped {
                 // A complete line in one callback can be decoded directly.
-                store(
-                    firmware,
-                    firmware_bytes,
-                    FIRMWARE_ROWS,
-                    next_sequence,
-                    Kind::Firmware,
-                    fragment,
-                    false,
-                );
+                firmware.push(Kind::Firmware, fragment, false, next_sequence);
                 continue;
             }
             let take = fragment.len().min(LINE_BYTES - input.pending.len());
             input.pending.extend_from_slice(&fragment[..take]);
             input.clipped |= take < fragment.len();
             if finished {
-                store(
-                    firmware,
-                    firmware_bytes,
-                    FIRMWARE_ROWS,
-                    next_sequence,
-                    Kind::Firmware,
-                    &input.pending,
-                    input.clipped,
-                );
+                firmware.push(Kind::Firmware, &input.pending, input.clipped, next_sequence);
                 input.pending.clear();
                 input.clipped = false;
             }
@@ -199,63 +262,6 @@ fn line_part<'a>(part: &'a [u8], after_cr: &mut bool) -> Option<(&'a [u8], bool)
     Some((part, false))
 }
 
-fn store(
-    queue: &mut VecDeque<Row>,
-    bytes_used: &mut usize,
-    limit: usize,
-    next_sequence: &mut u64,
-    kind: Kind,
-    bytes: &[u8],
-    already_clipped: bool,
-) {
-    let clipped = already_clipped || bytes.len() > LINE_BYTES;
-    let mut bytes = &bytes[..bytes.len().min(LINE_BYTES)];
-    if clipped {
-        // Only the final UTF-8 code point may have been split by the limit.
-        let tail = bytes.len().saturating_sub(4);
-        if let Some(start) = bytes[tail..].iter().rposition(|byte| *byte & 0xc0 != 0x80) {
-            let start = tail + start;
-            if std::str::from_utf8(&bytes[start..]).is_err_and(|error| error.error_len().is_none())
-            {
-                bytes = &bytes[..start];
-            }
-        }
-    }
-
-    let message = String::from_utf8_lossy(bytes);
-    let prefix = kind.prefix();
-    let mut text =
-        String::with_capacity(prefix.len() + message.len() + if clipped { 3 } else { 0 });
-    text.push_str(prefix);
-    if message.chars().any(|c| c != '\t' && c.is_control()) {
-        text.extend(message.chars().map(|c| {
-            if c != '\t' && c.is_control() {
-                '�'
-            } else {
-                c
-            }
-        }));
-    } else {
-        text.push_str(&message);
-    }
-    if clipped {
-        text.push('…');
-    }
-
-    let size = text.len();
-    while !queue.is_empty() && (queue.len() >= limit || *bytes_used + size > HISTORY_BYTES) {
-        let Some(old) = queue.pop_front() else { break };
-        *bytes_used = bytes_used.saturating_sub(old.text.len());
-    }
-    queue.push_back(Row {
-        sequence: *next_sequence,
-        kind,
-        text: Arc::new(text),
-    });
-    *bytes_used += size;
-    *next_sequence += 1;
-}
-
 impl History {
     fn len(&self, source: Source) -> usize {
         match source {
@@ -287,10 +293,72 @@ impl History {
 
     fn clear(&mut self) {
         self.simulator.clear();
-        self.simulator_bytes = 0;
         self.firmware.clear();
-        self.firmware_bytes = 0;
         self.input.reset();
+    }
+}
+
+/// Caches laid-out rows for the visible window so live repaints only shape new lines.
+#[derive(Default)]
+struct GalleyCache {
+    entries: HashMap<GalleyKey, Arc<Galley>>,
+    width: u32,
+    font_size: u32,
+    family: Option<FontFamily>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GalleyKey {
+    sequence: u64,
+    width: u32,
+    font_size: u32,
+    family: FontFamily,
+    color: Color32,
+}
+
+impl GalleyCache {
+    fn galley(&mut self, ui: &Ui, row: &Row, width: f32, font: &FontId) -> Arc<Galley> {
+        let key = GalleyKey {
+            sequence: row.sequence,
+            width: width.to_bits(),
+            font_size: font.size.to_bits(),
+            family: font.family.clone(),
+            color: row.kind.color(),
+        };
+        // A width, font or scale change invalidates every cached layout.
+        if self.family.as_ref() != Some(&font.family)
+            || self.width != key.width
+            || self.font_size != key.font_size
+        {
+            self.entries.clear();
+            self.family = Some(font.family.clone());
+            self.width = key.width;
+            self.font_size = key.font_size;
+        }
+        if let Some(galley) = self.entries.get(&key) {
+            return Arc::clone(galley);
+        }
+        let galley = ui.painter().layout_no_wrap(
+            row.text.as_ref().clone(),
+            font.clone(),
+            row.kind.color(),
+        );
+        self.entries.insert(key, Arc::clone(&galley));
+        galley
+    }
+
+    fn retain_rows(&mut self, rows: &[Row]) {
+        self.entries
+            .retain(|key, _| rows.iter().any(|row| row.sequence == key.sequence));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -302,6 +370,7 @@ pub(crate) struct LogPanel {
     visible: Vec<Row>,
     known_width: f32,
     pixels_per_point: f32,
+    galleys: GalleyCache,
 }
 
 impl LogPanel {
@@ -366,6 +435,7 @@ impl LogPanel {
         if clear || previous_source != source || self.pixels_per_point != scale {
             self.known_width = 0.0;
             self.pixels_per_point = scale;
+            self.galleys.clear();
         }
 
         let row_count = match &self.paused {
@@ -374,6 +444,7 @@ impl LogPanel {
         };
         let font = TextStyle::Monospace.resolve(ui.style());
         let row_height = ui.text_style_height(&TextStyle::Monospace).ceil() + 2.0;
+        let layout_width = ui.available_width();
         let jump_to_latest = live && (!was_live || previous_source != source);
         let scroll = ScrollArea::both()
             .id_salt(("runtime_logs", source))
@@ -395,6 +466,7 @@ impl LogPanel {
                 };
                 self.visible.clear();
                 if row_count == 0 {
+                    self.galleys.clear();
                     scroll.show(ui, |ui| {
                         ui.colored_label(Color32::from_gray(155), "暂无运行日志");
                     });
@@ -403,8 +475,10 @@ impl LogPanel {
                 scroll.show_rows(ui, row_height, row_count, |ui, range| {
                     let start = range.start;
                     let count = range.len();
+                    let mut visible = std::mem::take(&mut self.visible);
+                    visible.clear();
                     if let Some(rows) = &self.paused {
-                        self.visible.extend(
+                        visible.extend(
                             rows.iter()
                                 .filter(|row| source.includes(row.kind))
                                 .skip(start)
@@ -412,16 +486,11 @@ impl LogPanel {
                                 .cloned(),
                         );
                     } else {
-                        self.visible
-                            .extend(log.lock().rows(source).skip(start).take(count).cloned());
+                        visible.extend(log.lock().rows(source).skip(start).take(count).cloned());
                     }
                     // Keep horizontal scrolling stable when the longest visible line scrolls out.
-                    for row in &self.visible {
-                        let galley = ui.painter().layout_no_wrap(
-                            row.text.as_ref().clone(),
-                            font.clone(),
-                            row.kind.color(),
-                        );
+                    for row in &visible {
+                        let galley = self.galleys.galley(ui, row, layout_width, &font);
                         self.known_width = self.known_width.max(galley.size().x + 2.0);
                         let (_, rect) = ui.allocate_space(egui::vec2(self.known_width, row_height));
                         ui.painter().galley(
@@ -430,6 +499,8 @@ impl LogPanel {
                             row.kind.color(),
                         );
                     }
+                    self.galleys.retain_rows(&visible);
+                    self.visible = visible;
                     ui.set_min_width(self.known_width);
                 });
             });
@@ -516,5 +587,41 @@ mod tests {
         assert_eq!(rows[0], format!("[模拟器] {start}…"));
         assert_eq!(rows[1], format!("[固件] {start}…"));
         assert_eq!(rows[2], "[固件] next");
+    }
+
+    #[test]
+    fn galley_cache_reuses_rows_and_invalidates_on_width_or_font_change() {
+        let ctx = egui::Context::default();
+        crate::companion::install_test_font(&ctx);
+        let row = Row {
+            sequence: 7,
+            kind: Kind::Simulator,
+            text: Arc::new("[模拟器] cache".to_owned()),
+        };
+        let mut cache = GalleyCache::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = TextStyle::Monospace.resolve(ui.style());
+            let first = cache.galley(ui, &row, 200.0, &font);
+            let second = cache.galley(ui, &row, 200.0, &font);
+            assert!(Arc::ptr_eq(&first, &second));
+            assert_eq!(cache.len(), 1);
+
+            cache.galley(ui, &row, 320.0, &font);
+            assert_eq!(cache.len(), 1, "width change replaces stale layouts");
+
+            let resized = FontId::new(font.size + 1.0, font.family.clone());
+            let layout = cache.galley(ui, &row, 320.0, &resized);
+            assert!(!Arc::ptr_eq(&first, &layout));
+            assert_eq!(cache.len(), 1, "font change replaces stale layouts");
+
+            let other = Row {
+                sequence: 8,
+                ..row.clone()
+            };
+            cache.galley(ui, &other, 320.0, &resized);
+            assert_eq!(cache.len(), 2);
+            cache.retain_rows(std::slice::from_ref(&row));
+            assert_eq!(cache.len(), 1, "cache only keeps the visible window");
+        });
     }
 }

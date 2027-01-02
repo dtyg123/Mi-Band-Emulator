@@ -39,13 +39,15 @@ pub(super) struct Installer {
 }
 
 impl Installer {
-    fn busy(&self, hub: &GuiHub) -> bool {
-        self.pending.is_some() || matches!(hub.install_status(), InstallStatus::Working { .. })
+    fn busy(&self, status: &InstallStatus) -> bool {
+        self.pending.is_some() || matches!(status, InstallStatus::Working { .. })
     }
 
     pub(super) fn drop_files(&mut self, files: &[DroppedFileHandle], hub: &GuiHub) {
         self.poll(hub);
-        if self.busy(hub) {
+        // Read the shared status once after poll instead of locking per helper.
+        let status = hub.install_status();
+        if self.busy(&status) {
             return;
         }
         match files {
@@ -96,10 +98,13 @@ impl Installer {
 
     pub(super) fn show(&mut self, ui: &mut Ui, hub: &GuiHub, ready: bool) {
         self.poll(hub);
+        // poll() may have submitted a preview result; clone the shared status
+        // once for this frame and reuse it for every button and label below.
+        let mut status = hub.install_status();
         section(ui, "安装预览", |ui| {
             ui.spacing_mut().item_spacing.y = 6.;
             ui.label("仅选择可信安装包。安装期间请勿关机。");
-            ui.add_enabled_ui(!self.busy(hub), |ui| {
+            ui.add_enabled_ui(!self.busy(&status), |ui| {
                 if action(ui, "选择文件") {
                     self.select(None, hub);
                 }
@@ -125,9 +130,11 @@ impl Installer {
                     ui.label(format!("版本：{} ({})", package.version, package.version_code));
                 }
                 ui.label(format!("大小：{} 字节", package.bytes.len()));
-                ui.add_enabled_ui(ready && !self.busy(hub), |ui| {
+                ui.add_enabled_ui(ready && !self.busy(&status), |ui| {
                     if action(ui, "安装") {
                         hub.submit_install(Arc::clone(package));
+                        // Submit changes the shared status in this frame.
+                        status = hub.install_status();
                     }
                 });
             } else {
@@ -136,11 +143,11 @@ impl Installer {
             if !ready {
                 ui.weak("请等待手环启动完成后再安装。");
             }
-            match hub.install_status() {
+            match &status {
                 InstallStatus::Idle => {}
                 InstallStatus::Working { percent, message } => {
-                    ui.add(ProgressBar::new(f32::from(percent.min(100)) / 100.).show_percentage());
-                    ui.label(message);
+                    ui.add(ProgressBar::new(f32::from((*percent).min(100)) / 100.).show_percentage());
+                    ui.label(message.as_str());
                 }
                 InstallStatus::Success(msg) => {
                     ui.colored_label(Color32::LIGHT_GREEN, format!("安装成功：{msg}"));
@@ -263,11 +270,11 @@ mod tests {
         hub.submit_install(installer.preview.as_ref().unwrap().package.clone());
         hub.submit_install(package.clone());
         installer.drop_files(&[], &hub);
-        assert!(installer.busy(&hub));
+        assert!(installer.busy(&hub.install_status()));
         assert!(matches!(events.try_recv(), Ok(GuiEvent::Install(p)) if Arc::ptr_eq(&p, &package)));
         assert!(events.try_recv().is_err());
         hub.set_install_status(failure);
-        assert!(!installer.busy(&hub));
+        assert!(!installer.busy(&hub.install_status()));
         hub.set_power(n67_core::engine::PowerState::Restarting);
         hub.set_power(n67_core::engine::PowerState::Running);
         hub.submit_install(package.clone());

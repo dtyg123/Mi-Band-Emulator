@@ -1,11 +1,48 @@
 use eframe::egui::{self, vec2, Align, Button, Color32, Label, Layout, RichText, TextEdit, Ui};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub id: String,
     pub name: String,
     pub modified: String,
     pub size: String,
+}
+
+/// Per-entry rendering strings rebuilt only when the entry slice changes.
+#[derive(Default)]
+struct EntryCache {
+    snapshot: Vec<Entry>,
+    name_lower: Vec<String>,
+    details: Vec<String>,
+    selected_label: Vec<String>,
+    matched: Vec<usize>,
+}
+
+impl EntryCache {
+    fn sync(&mut self, entries: &[Entry]) {
+        if self.snapshot.as_slice() == entries {
+            return;
+        }
+        self.snapshot.clear();
+        self.snapshot.extend_from_slice(entries);
+        self.name_lower.clear();
+        self.details.clear();
+        self.selected_label.clear();
+        for entry in entries {
+            self.name_lower.push(entry.name.to_lowercase());
+            self.details.push(format!("{}  ·  {}", entry.modified, entry.size));
+            self.selected_label.push(format!("已选  {}", entry.name));
+        }
+    }
+
+    fn filter(&mut self, entries: &[Entry], query_lower: &str) {
+        self.matched.clear();
+        for index in 0..entries.len() {
+            if query_lower.is_empty() || self.name_lower[index].contains(query_lower) {
+                self.matched.push(index);
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -29,6 +66,9 @@ pub(crate) struct Startup {
     selected: Option<String>,
     new_name: String,
     search: String,
+    // Cached trimmed lowercase query, rebuilt only when `search` changes.
+    search_lower: Option<(String, String)>,
+    entries: EntryCache,
     // Edits always refer to the selected id, never a position in the filtered list.
     edit: Option<Edit>,
 }
@@ -68,11 +108,12 @@ fn band_preview(ui: &mut Ui, height: f32) {
     painter.rect_filled(rect(56., 94.), 25, BACKGROUND);
     painter.rect_filled(rect(48., 86.), 22, Color32::from_rgb(12, 18, 26));
     let stroke = Stroke::new(2.6 * scale, ACCENT);
-    let arc = (0..=36).map(|i| {
+    let mut arc = [egui::Pos2::ZERO; 37];
+    for (i, point) in arc.iter_mut().enumerate() {
         let angle = (i as f32 * (180.0 / 22.0) - 57.24).to_radians();
-        center + egui::Vec2::angled(angle) * (12. * scale)
-    }).collect();
-    painter.add(egui::Shape::line(arc, stroke));
+        *point = center + egui::Vec2::angled(angle) * (12. * scale);
+    }
+    painter.add(egui::Shape::line(arc.to_vec(), stroke));
     painter.line_segment([center - vec2(0., 15.) * scale, center], stroke);
 }
 
@@ -251,15 +292,30 @@ impl Startup {
             return None;
         }
 
-        let query = self.search.trim().to_lowercase();
-        let visible = |entry: &Entry| query.is_empty() || entry.name.to_lowercase().contains(&query);
-        let mut matches = entries.iter().filter(|e| visible(e)).peekable();
-        let first = matches.peek();
-        if !entries.iter().any(|e| self.selected.as_ref() == Some(&e.id) && visible(e)) {
-            self.selected = first.map(|e| e.id.clone());
+        let mut cache = std::mem::take(&mut self.entries);
+        cache.sync(entries);
+        let stale = match &self.search_lower {
+            Some((raw, _)) => raw != &self.search,
+            None => true,
+        };
+        if stale {
+            let lower = self.search.trim().to_lowercase();
+            self.search_lower = Some((self.search.clone(), lower));
+        }
+        let query = self
+            .search_lower
+            .as_ref()
+            .map_or("", |(_, lower)| lower.as_str());
+        cache.filter(entries, query);
+        let selected_visible = self.selected.as_ref().is_some_and(|id| {
+            cache.matched.iter().any(|&index| entries[index].id == *id)
+        });
+        if !selected_visible {
+            self.selected = cache.matched.first().map(|&index| entries[index].id.clone());
             self.edit = None;
         }
-        if first.is_none() {
+        if cache.matched.is_empty() {
+            self.entries = cache;
             explanation(ui, "没有匹配的存档", "试试其他名称，或清空搜索框。");
             return None;
         }
@@ -271,7 +327,8 @@ impl Startup {
         list
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.;
-                for entry in matches {
+                for &index in &cache.matched {
+                    let entry = &entries[index];
                     ui.push_id(&entry.id, |ui| {
                         let selected = self.selected.as_ref() == Some(&entry.id);
                         egui::Frame::new().fill(if selected { SELECTED } else { CARD })
@@ -291,11 +348,11 @@ impl Startup {
                                         self.selected = Some(entry.id.clone());
                                         self.edit = Some(Edit::Rename(entry.name.clone()));
                                     }
-                                    let details = format!("{}  ·  {}", entry.modified, entry.size);
-                                    let shown = if ui.available_width() < 420. { &entry.modified } else { &details };
+                                    let details = &cache.details[index];
+                                    let shown = if ui.available_width() < 420. { &entry.modified } else { details };
                                     ui.label(RichText::new(shown).size(12.).color(MUTED)).on_hover_text(details);
-                                    let label = if selected { format!("已选  {}", entry.name) }
-                                        else { entry.name.clone() };
+                                    let label = if selected { cache.selected_label[index].as_str() }
+                                        else { entry.name.as_str() };
                                     let pick = Button::new(RichText::new(label).size(15.))
                                         .frame(false).truncate();
                                     if ui.add_sized([ui.available_width(), 32.], pick)
@@ -308,6 +365,7 @@ impl Startup {
                     });
                 }
             });
+        self.entries = cache;
         action
     }
 

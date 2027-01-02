@@ -102,12 +102,14 @@ impl Tab {
     }
 
     fn state_label(&self) -> String {
-        let state = if self.failure.is_some() { "已停止" }
-            else if self.app.closing { "保存中" }
-            else if self.pending() { "开机中" }
-            else if !self.app.in_session { "启动器" }
-            else if self.app.hub.frame.lock().unwrap().power == PowerState::Off { "已关机" }
-            else { self.app.save_name.as_deref().unwrap_or("临时") };
+        let state = state_text(
+            self.failure.is_some(),
+            self.app.closing,
+            self.pending(),
+            self.app.in_session,
+            self.app.hub.power_off(),
+            self.app.save_name.as_deref(),
+        );
         format!("手环 {} · {state}", self.app.hub.id)
     }
 
@@ -115,6 +117,24 @@ impl Tab {
         let fw = &self.project.firmware;
         format!("{} {} · {}", fw.profile.code, fw.version, self.state_label())
     }
+}
+
+/// The short state shown after the device number. Shared by the tab strip
+/// cache and tooltip labels so both always agree.
+fn state_text<'a>(
+    failure: bool,
+    closing: bool,
+    pending: bool,
+    in_session: bool,
+    off: bool,
+    save_name: Option<&'a str>,
+) -> &'a str {
+    if failure { "已停止" }
+    else if closing { "保存中" }
+    else if pending { "开机中" }
+    else if !in_session { "启动器" }
+    else if off { "已关机" }
+    else { save_name.unwrap_or("临时") }
 }
 
 impl Drop for Tab {
@@ -355,8 +375,8 @@ impl App for Workspace {
             body.set_bottom(panel.top());
             let mut console = ui.new_child(UiBuilder::new().id_salt(("log", id)).max_rect(panel));
             console.shrink_clip_rect(panel);
+            // LogPanel schedules its own refresh while live and none while paused.
             tab.panel.show(&mut console, &tab.app.hub.log);
-            ctx.request_repaint_after(Duration::from_millis(150));
         }
         let mut content = ui.new_child(UiBuilder::new().id_salt(("device", id)).max_rect(body));
         content.shrink_clip_rect(body);

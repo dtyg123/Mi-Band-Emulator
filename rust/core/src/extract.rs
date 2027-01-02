@@ -81,7 +81,7 @@ pub fn unpack(data: &[u8], guest_dir: &Path, imported: bool) -> Result<(), Strin
         return Err("无法识别 N67CN 系统包文件头".into());
     }
     let start = read_u32(data, 84, "firmware start")? as usize;
-    let length = read_u32(&data, 84 + 4, "firmware length")? as usize;
+    let length = read_u32(data, 84 + 4, "firmware length")? as usize;
     let end = start
         .checked_add(length)
         .ok_or_else(|| "firmware payload range overflow".to_string())?;

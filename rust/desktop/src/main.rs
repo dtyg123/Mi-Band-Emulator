@@ -624,9 +624,12 @@ fn run_engine(
 }
 
 fn save_frame_png(path: &Path, bgr: &[u8]) -> Result<(), String> {
-    let mut rgb = Vec::with_capacity(bgr.len());
-    for chunk in bgr.chunks_exact(3) {
-        rgb.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
+    let pixels = bgr.len() / 3;
+    let mut rgb = vec![0u8; pixels * 3];
+    for (dst, chunk) in rgb.chunks_exact_mut(3).zip(bgr.chunks_exact(3)) {
+        dst[0] = chunk[2];
+        dst[1] = chunk[1];
+        dst[2] = chunk[0];
     }
     image::save_buffer(
         path,
