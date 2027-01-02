@@ -206,7 +206,7 @@ cargo build --locked --release --manifest-path .\rust\Cargo.toml
 cargo test --locked --release --manifest-path .\rust\Cargo.toml
 ```
 
-可执行文件位于 `rust\target\release\n67sim.exe`。也可用 `pwsh -File .\rust\build-local.ps1` 构建，添加 `-Test` 运行测试。
+可执行文件位于 `rust\target\release\n67sim.exe`。
 
 ### 在 Linux 和 macOS 上构建
 
@@ -231,8 +231,15 @@ bash ./rust/build-desktop.sh --test
 
 ```powershell
 rustup target add aarch64-linux-android
-pwsh -File .\rust\build-android.ps1 -Check
-pwsh -File .\rust\build-apk.ps1
+cargo check --locked --manifest-path .\rust\Cargo.toml -p n67-android --target aarch64-linux-android
+
+# 编译原生库，链接器使用 NDK 自带的 clang
+cargo build --locked --manifest-path .\rust\Cargo.toml -p n67-android --release --target aarch64-linux-android `
+  --config "target.aarch64-linux-android.linker=`"$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android24-clang.cmd`""
+
+# 打包 APK
+cd .\rust\android
+gradle assembleDebug --no-daemon --console=plain
 ```
 
 Linux 和 macOS 可使用等价脚本：
@@ -243,9 +250,9 @@ bash ./rust/build-android.sh
 bash ./rust/build-apk.sh
 ```
 
-`-Check` 只检查 Rust JNI 工程。打包脚本会编译原生库并调用 Gradle。调试包输出到 `rust\android\app\build\outputs\apk\debug\app-debug.apk`。`-Release` 生成未签名的发布包，签名材料由使用者自行管理。
+上面的 `cargo check` 只检查 Rust JNI 工程，编译原生库和打包需要继续执行后面的 `cargo build` 与 `gradle`。调试包输出到 `rust\android\app\build\outputs\apk\debug\app-debug.apk`。把 Gradle 任务换成 `assembleRelease` 生成未签名的发布包，签名材料由使用者自行管理。
 
-如需在本地测试内置系统，可显式传入 PowerShell 的 `-IncludeGuest` 或 Bash 的 `--include-guest`。这会把本地 `guest/` 的系统资源加入 APK，请将该包留在本地。
+如需在本地测试内置系统，可在 Gradle 任务后追加 `-PincludeGuest=true`。这会把本地 `guest/` 的系统资源加入 APK，请将该包留在本地。
 
 ### 测试与源码
 

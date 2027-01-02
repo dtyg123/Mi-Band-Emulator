@@ -33,14 +33,14 @@ Rust workspace 位于 `rust/`，桌面二进制名称为 `n67sim`。
 Windows 本地构建和测试：
 
 ```powershell
-pwsh -NoProfile -File .\rust\build-local.ps1
-pwsh -NoProfile -File .\rust\build-local.ps1 -Test
+cargo build --locked --release --manifest-path .\rust\Cargo.toml
+cargo test --locked --release --manifest-path .\rust\Cargo.toml
 ```
 
 Linux 和 macOS 可以使用 Cargo 直接构建桌面包：
 
 ```bash
-cargo build --manifest-path rust/Cargo.toml --package n67sim --release
+cargo build --locked --release --manifest-path rust/Cargo.toml --package n67sim
 ```
 
 Linux 需要安装窗口和 OpenGL 相关开发包。具体依赖以 `.github/workflows/release.yml` 为准。
@@ -49,12 +49,14 @@ Linux 需要安装窗口和 OpenGL 相关开发包。具体依赖以 `.github/wo
 
 Android 模块位于 `rust/android/`，当前发行目标为 `arm64-v8a`。本地 Android 构建需要 Java 17、Android SDK、NDK `28.2.13676358` 和 Gradle。
 
+Android 原生库和 APK 的完整说明见 README 的“构建 Android 版”一节。Windows 上先编译原生库，再调用 Gradle 打包：
+
 ```powershell
-pwsh -NoProfile -File .\rust\build-android.ps1
-pwsh -NoProfile -File .\rust\build-apk.ps1 -Release
+cargo build --locked --manifest-path .\rust\Cargo.toml -p n67-android --release --target aarch64-linux-android --config "target.aarch64-linux-android.linker=`"$env:ANDROID_NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android24-clang.cmd`""
+gradle -p .\rust\android assembleRelease --no-daemon --console=plain
 ```
 
-Android 构建结束后应以脚本输出的实际 APK 路径为准。Release 构建在未配置签名时可能生成 `app-release-unsigned.apk`。
+Linux 和 macOS 可以使用 `rust/build-android.sh` 和 `rust/build-apk.sh`。Release 构建在未配置签名时生成 `rust/android/app/build/outputs/apk/release/app-release-unsigned.apk`。
 
 ### 云端构建
 
