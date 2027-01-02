@@ -48,6 +48,7 @@ body:
     id: platform
     attributes:
       label: 运行平台
+      multiple: true
       options:
         - Windows x64
         - Linux x64

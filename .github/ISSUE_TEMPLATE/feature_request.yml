@@ -21,20 +21,6 @@ body:
       required: false
 
   - type: dropdown
-    id: platforms
-    attributes:
-      label: 涉及平台
-      multiple: true
-      options:
-        - Windows x64
-        - Linux x64
-        - macOS ARM64
-        - Android ARM64
-        - 固件行为 / 兼容性
-    validations:
-      required: true
-
-  - type: dropdown
     id: has_pr
     attributes:
       label: 是否已有 PR
