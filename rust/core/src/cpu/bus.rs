@@ -2,13 +2,31 @@
 //! multiple addresses. MMIO and tracing are kept off the normal RAM path.
 use super::{Cpu, CpuHandle, Hook};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
     ffi::c_void,
     ptr,
 };
 
 const PAGE: usize = 4096;
+// Split the 20-bit page number in half. Unmapped 4 MiB regions need only
+// a directory entry; reading an unmapped address never creates a table.
+const TABLE_LEN: usize = 1 << 10;
+type PageTable = [Cell<*mut u8>; TABLE_LEN];
+// Anonymous mappings share this read-only page until their first write.
+static ZERO_PAGE: [u8; PAGE] = [0; PAGE];
+// Erased flash shares this read-only page until its first program; only the
+// firmware image itself stays resident, so the chip tail costs no memory.
+static FF_PAGE: [u8; PAGE] = [0xff; PAGE];
+
+fn page_range(addr: u64, size: u64) -> std::ops::Range<usize> {
+    assert_eq!((addr | size) & 4095, 0);
+    let end = addr.saturating_add(size);
+    assert!(end <= 1 << 32);
+    // The exclusive end can be 4 GiB, even on a 32-bit host.
+    (addr >> 12) as usize..(end >> 12) as usize
+}
+
 type Read = unsafe extern "C" fn(CpuHandle, u64, u32, *mut c_void) -> u64;
 type Write = unsafe extern "C" fn(CpuHandle, u64, u32, u64, *mut c_void);
 #[derive(Clone, Copy)]
@@ -22,12 +40,14 @@ struct Device {
 pub(super) struct Bus {
     pub regs: RefCell<[u32; 53]>,
     pub stop: Cell<bool>,
-    pages: Box<[Cell<*mut u8>]>,
+    tables: Box<[OnceCell<Box<PageTable>>]>,
     // NOR aliases share one backing allocation. Epochs are tracked per
     // physical page so a write does not invalidate unrelated translations.
     flash: Cell<(usize, usize)>,
-    flash_epochs: RefCell<Option<Box<[Cell<u64>]>>>,
-    owned: RefCell<Vec<Box<[u8]>>>,
+    flash_epochs: OnceCell<Box<[Cell<u64>]>>,
+    // Keyed by guest page number. Rehashing moves only the Vec headers;
+    // buffers are never resized and are released after clearing their slots.
+    owned: RefCell<HashMap<usize, Vec<u8>>>,
     devices: RefCell<HashMap<u32, Device>>,
 }
 
@@ -36,7 +56,7 @@ impl Bus {
         Self {
             regs: RefCell::new([0; 53]),
             stop: Cell::new(false),
-            pages: vec![Cell::new(ptr::null_mut()); 1 << 20].into_boxed_slice(),
+            tables: (0..TABLE_LEN).map(|_| OnceCell::new()).collect(),
             flash: Cell::new((0, 0)),
             flash_epochs: Default::default(),
             owned: Default::default(),
@@ -45,7 +65,15 @@ impl Bus {
     }
     #[inline(always)]
     fn page(&self, addr: u32) -> *mut u8 {
-        self.pages[(addr >> 12) as usize].get()
+        let index = (addr >> 12) as usize;
+        self.tables[index / TABLE_LEN]
+            .get()
+            .map_or(ptr::null_mut(), |table| table[index % TABLE_LEN].get())
+    }
+    fn mapping_slot(&self, index: usize) -> &Cell<*mut u8> {
+        let table = self.tables[index / TABLE_LEN]
+            .get_or_init(|| Box::new(std::array::from_fn(|_| Cell::new(ptr::null_mut()))));
+        &table[index % TABLE_LEN]
     }
     pub(super) fn code_word(&self, pc: u32) -> Option<u32> {
         let page = self.page(pc);
@@ -66,27 +94,46 @@ impl Bus {
             Some(if a < 0xe800 { a } else { pair.rotate_left(16) })
         }
     }
-    pub(super) fn code_epoch(&self, pc: u32) -> u64 {
+    #[inline]
+    pub(super) fn flash_page(&self, pc: u32) -> Option<usize> {
         let page = self.page(pc);
         let (base, len) = self.flash.get();
         let offset = (page as usize).wrapping_sub(base);
-        if offset >= len {
-            return 0;
-        }
-        self.flash_epochs
-            .borrow()
-            .as_ref()
-            .map_or(0, |epochs| epochs[offset / PAGE].get())
+        (offset < len).then_some(offset / PAGE)
     }
     #[inline]
-    fn writing(&self, page: *mut u8) {
+    pub(super) fn flash_epoch(&self, index: usize) -> &Cell<u64> {
+        &self.flash_epochs.get().expect("mapped NOR")[index]
+    }
+    #[cfg(test)]
+    pub(super) fn code_epoch(&self, pc: u32) -> u64 {
+        self.flash_page(pc).map_or(0, |i| self.flash_epoch(i).get())
+    }
+    #[cold]
+    fn materialize(&self, addr: u32, erased: bool) -> *mut u8 {
+        let index = (addr >> 12) as usize;
+        let mut owned = self.owned.borrow_mut();
+        let data = owned
+            .entry(index)
+            .or_insert_with(|| if erased { vec![0xff; PAGE] } else { vec![0; PAGE] });
+        let page = data.as_mut_ptr();
+        self.mapping_slot(index).set(page);
+        page
+    }
+    #[inline]
+    fn writable_page(&self, addr: u32, page: *mut u8) -> *mut u8 {
+        if ptr::eq(page, ZERO_PAGE.as_ptr()) {
+            return self.materialize(addr, false);
+        }
+        if ptr::eq(page, FF_PAGE.as_ptr()) {
+            return self.materialize(addr, true);
+        }
         let (base, len) = self.flash.get();
         let offset = (page as usize).wrapping_sub(base);
         if offset < len {
             if let Some(epoch) = self
                 .flash_epochs
-                .borrow()
-                .as_ref()
+                .get()
                 .and_then(|epochs| epochs.get(offset / PAGE))
             {
                 epoch.set(
@@ -97,6 +144,7 @@ impl Bus {
                 );
             }
         }
+        page
     }
     // The debugger and board use byte slices, including across page boundaries.
     // Host accesses must not recursively fire guest watchpoints.
@@ -120,12 +168,12 @@ impl Bus {
             let base = self.page(addr as u32);
             let off = addr as usize & (PAGE - 1);
             let mut n = len.min(PAGE - off);
-            // SAFETY: the mapped allocations cover whole pages for the lifetime
-            // of the board; n fits both the current page and remaining slice.
+            // SAFETY: each mapping covers a full page until unmapped. No page
+            // pointer is reused across a device callback or after unmapping.
             unsafe {
                 if !base.is_null() {
                     if write {
-                        self.writing(base);
+                        let base = self.writable_page(addr as u32, base);
                         ptr::copy(buf, base.add(off), n)
                     } else {
                         ptr::copy(base.add(off), buf, n)
@@ -171,43 +219,76 @@ impl Bus {
 impl Cpu {
     /// Map one firmware image through its board aliases. The caller keeps the
     /// allocation pinned and routes all subsequent writes through this bus.
-    pub unsafe fn map_flash(&mut self, windows: &[u64], flash: &mut [u8]) {
+    /// Guest bytes beyond `flash.len()` up to `sparse_total` per window are
+    /// served from a shared erased (0xff) page and materialized on first write.
+    pub unsafe fn map_flash(&mut self, windows: &[u64], flash: &mut [u8], sparse_total: u64) {
         assert_eq!(flash.len() % PAGE, 0);
         assert_eq!(self.bus.flash.get().1, 0);
+        assert!(sparse_total >= flash.len() as u64);
         let data = flash.as_mut_ptr();
         self.bus.flash.set((data as usize, flash.len()));
-        self.bus.flash_epochs.replace(Some(
-            (0..flash.len() / PAGE)
-                .map(|_| Cell::new(1))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        ));
+        let epochs = (0..flash.len() / PAGE).map(|_| Cell::new(1)).collect();
+        assert!(self.bus.flash_epochs.set(epochs).is_ok());
+        self.blocks.invalidate();
+        // Map every real NOR alias before installing sparse erased tails. An
+        // alias can overlap a prior window's tail; the real flash mapping must
+        // win in that overlap while unrelated existing mappings still fail.
         for &base in windows {
-            self.mem_map_ptr(base, flash.len() as u64, data.cast());
+            for (i, index) in page_range(base, flash.len() as u64).enumerate() {
+                let slot = self.bus.mapping_slot(index);
+                let page = data.cast::<u8>().add(i * PAGE);
+                let current = slot.get();
+                assert!(current.is_null() || ptr::eq(current, FF_PAGE.as_ptr()) || current == page);
+                slot.set(page);
+            }
+        }
+        for &base in windows {
+            let tail = sparse_total - flash.len() as u64;
+            if tail == 0 {
+                continue;
+            }
+            assert_eq!(tail % PAGE as u64, 0);
+            for index in page_range(base + flash.len() as u64, tail) {
+                let slot = self.bus.mapping_slot(index);
+                if slot.get().is_null() {
+                    slot.set(FF_PAGE.as_ptr().cast_mut());
+                } else {
+                    assert!(ptr::eq(slot.get(), FF_PAGE.as_ptr())
+                        || (self.bus.flash.get().0..self.bus.flash.get().0 + self.bus.flash.get().1)
+                            .contains(&(slot.get() as usize)));
+                }
+            }
         }
     }
     pub fn mem_map(&mut self, addr: u64, size: u64) {
-        let mut buf = vec![0; size as usize].into_boxed_slice();
-        unsafe { self.mem_map_ptr(addr, size, buf.as_mut_ptr().cast()) };
-        self.bus.owned.borrow_mut().push(buf);
+        let range = page_range(addr, size);
+        self.blocks.invalidate();
+        for index in range {
+            let slot = self.bus.mapping_slot(index);
+            assert!(slot.get().is_null());
+            slot.set(ZERO_PAGE.as_ptr().cast_mut());
+        }
     }
     /// The caller owns `size` bytes and must keep the allocation pinned and
     /// accessible until the board is reset or dropped. Execution is single-threaded.
     pub unsafe fn mem_map_ptr(&mut self, addr: u64, size: u64, data: *mut c_void) {
-        assert_eq!((addr | size) & 4095, 0);
-        assert!(addr.saturating_add(size) <= 1 << 32);
+        let range = page_range(addr, size);
+        assert!(size <= isize::MAX as u64);
         assert!(!data.is_null());
         self.blocks.invalidate();
-        for delta in (0..size as usize).step_by(PAGE) {
-            let slot = &self.bus.pages[(addr as usize + delta) >> 12];
+        for (i, index) in range.enumerate() {
+            let slot = self.bus.mapping_slot(index);
             assert!(slot.get().is_null());
-            slot.set(data.cast::<u8>().add(delta));
+            slot.set(data.cast::<u8>().add(i * PAGE));
         }
     }
     pub fn mem_unmap(&mut self, addr: u64, size: u64) {
-        assert_eq!(addr & 4095, 0);
-        assert_eq!(size, 4096);
-        self.bus.pages[addr as usize >> 12].set(ptr::null_mut());
+        assert_eq!(size, PAGE as u64);
+        let index = page_range(addr, size).start;
+        if let Some(table) = self.bus.tables[index / TABLE_LEN].get() {
+            table[index % TABLE_LEN].set(ptr::null_mut());
+        }
+        self.bus.owned.borrow_mut().remove(&index);
         self.blocks.invalidate();
     }
     pub fn mmio_map(
@@ -219,11 +300,11 @@ impl Cpu {
         write: Write,
         write_ctx: *mut c_void,
     ) {
-        assert_eq!(size, 4096);
-        assert_eq!(addr & 4095, 0);
+        assert_eq!(size, PAGE as u64);
+        let index = page_range(addr, size).start;
         assert!(self.bus.page(addr as u32).is_null());
         self.bus.devices.borrow_mut().insert(
-            (addr >> 12) as u32,
+            index as u32,
             Device {
                 read,
                 read_ctx,
@@ -265,6 +346,10 @@ impl Cpu {
                 continue;
             }
             let cb = match (write, h) {
+                (true, Hook::ObserveWrite(observe)) => {
+                    unsafe { observe(addr, n, ud) };
+                    continue;
+                }
                 (true, Hook::Write(cb)) | (false, Hook::Read(cb)) => cb,
                 _ => continue,
             };
@@ -325,7 +410,8 @@ impl Cpu {
                 .write(addr as u64, &v.to_le_bytes()[..n])
                 .map_err(|e| self.unmapped(addr, n, e));
         }
-        // SAFETY: as in load; the board runs on a single worker.
+        let page = self.bus.writable_page(addr, page);
+        // SAFETY: as in load; writable_page has detached any shared zero page.
         unsafe {
             let p = page.add(off);
             match n {
@@ -344,6 +430,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn page_tables_follow_mappings_across_directory_boundaries() {
+        let mut cpu = Cpu::new();
+        let boundary = (TABLE_LEN * PAGE) as u32;
+        assert!(cpu.bus.page(boundary).is_null());
+        assert!(cpu.bus.tables.iter().all(|t| t.get().is_none()));
+        cpu.mem_map(u64::from(boundary) - PAGE as u64, (2 * PAGE) as u64);
+        assert_eq!(cpu.bus.tables.iter().filter(|t| t.get().is_some()).count(), 2);
+        cpu.mem_write(u64::from(boundary - 1), &[5, 9]).unwrap();
+        assert_eq!(cpu.load(boundary - 1, 2), Ok(0x0905));
+        cpu.mem_unmap(u64::from(boundary), PAGE as u64);
+        assert!(cpu.bus.page(boundary).is_null());
+        assert_eq!(cpu.load(boundary - 1, 1), Ok(5));
+        cpu.mem_map(u64::from(boundary), PAGE as u64);
+        assert_eq!(cpu.load(boundary, 1), Ok(0));
+    }
+
+    #[test]
+    fn anonymous_pages_stay_sparse_through_the_last_guest_byte() {
+        let mut cpu = Cpu::new();
+        cpu.mem_map(0, 1u64 << 32);
+        assert_eq!(cpu.fetch(0x1000), Ok(0));
+        assert_eq!(cpu.bus.code_word(0x2000), Some(0));
+        assert_eq!(cpu.load(0xffff_fffc, 4), Ok(0));
+        assert_eq!(cpu.store(u32::MAX, 2, 0xffff), Err(7));
+        assert_eq!(cpu.mem_write(1u64 << 32, &[1]), Err(7));
+        assert!(cpu.bus.owned.borrow().is_empty());
+
+        cpu.store(u32::MAX, 1, 0xaa).unwrap();
+        cpu.store(u32::MAX - 1, 1, 0xbb).unwrap();
+        assert_eq!(cpu.load(0xffff_fffc, 4), Ok(0xaabb_0000));
+        assert_eq!(cpu.load(0xfffc, 4), Ok(0));
+        assert_eq!(cpu.load(0, 1), Ok(0));
+        assert_eq!(cpu.bus.owned.borrow().len(), 1);
+    }
+
+    #[test]
+    fn guest_and_host_writes_detach_each_crossed_page() {
+        let mut cpu = Cpu::new();
+        cpu.mem_map(0x1000, 0x5000);
+        cpu.store(0x1fff, 4, 0x4433_2211).unwrap();
+        assert_eq!(cpu.bus.owned.borrow().len(), 2);
+        cpu.ops().mem_write(0x3fff, &[0xaa, 0xbb]).unwrap();
+        assert_eq!(cpu.bus.owned.borrow().len(), 4);
+        assert_eq!(cpu.load(0x1fff, 4), Ok(0x4433_2211));
+        assert_eq!(cpu.load(0x3ffe, 4), Ok(0x00bb_aa00));
+        assert_eq!(cpu.load(0x5000, 4), Ok(0));
+    }
+
+    #[test]
+    fn unmap_releases_only_the_detached_page_and_remap_starts_zeroed() {
+        let mut cpu = Cpu::new();
+        cpu.mem_map(0x1000, 0x3000);
+        cpu.mem_write(0x1fff, &[1, 2]).unwrap();
+        cpu.mem_unmap(0x2000, 4096);
+        cpu.mem_unmap(0x3000, 4096);
+        assert_eq!(cpu.bus.owned.borrow().len(), 1);
+        assert_eq!(cpu.load(0x2000, 1), Err(6));
+        assert_eq!(cpu.store(0x3000, 1, 3), Err(7));
+        cpu.mem_map(0x2000, 0x2000);
+        assert_eq!(cpu.load(0x1fff, 2), Ok(1));
+        assert_eq!(cpu.load(0x3000, 1), Ok(0));
+        assert_eq!(cpu.bus.owned.borrow().len(), 1);
+    }
+
+    #[test]
+    fn write_observer_counts_only_in_range_guest_stores_without_syncing_registers() {
+        unsafe fn count(_: u32, size: usize, ctx: *mut c_void) {
+            *ctx.cast::<usize>() += size;
+        }
+        let mut cpu = Cpu::new();
+        let mut bytes = 0usize;
+        cpu.mem_map(0x1000, PAGE as u64);
+        cpu.hook_add(Hook::ObserveWrite(count), ptr::from_mut(&mut bytes).cast(), 0x1004, 0x1007);
+        cpu.r[0] = 123;
+        cpu.store(0x1000, 4, 7).unwrap();
+        cpu.store(0x1004, 2, 42).unwrap();
+        cpu.store(0x1007, 1, 9).unwrap();
+        cpu.mem_write(0x1006, &[3]).unwrap();
+        assert_eq!(cpu.load(0x1004, 4), Ok(0x0903_002a));
+        assert_eq!(bytes, 3);
+        assert_eq!(cpu.reg_read(crate::cpu::reg::R0), 0);
+        assert_eq!(cpu.r[0], 123);
+    }
+
+    #[test]
+    fn watchpoint_can_detach_the_page_before_the_guest_write() {
+        unsafe extern "C" fn write(
+            _: CpuHandle,
+            _: i32,
+            addr: u64,
+            _: u32,
+            _: i64,
+            ctx: *mut c_void,
+        ) {
+            let ops = &*ctx.cast::<crate::cpu::CpuOps>();
+            let _ = ops.mem_write(addr + 1, &[0xbb]);
+        }
+        let mut cpu = Cpu::new();
+        let mut ops = cpu.ops();
+        cpu.hook_add(
+            Hook::Write(write),
+            ptr::from_mut(&mut ops).cast(),
+            0x1000,
+            0x1001,
+        );
+        cpu.mem_map(0x1000, 4096);
+        cpu.store(0x1000, 1, 0xaa).unwrap();
+        assert_eq!(cpu.load(0x1000, 2), Ok(0xbbaa));
+        assert_eq!(cpu.bus.owned.borrow().len(), 1);
+    }
+
+    #[test]
     fn aliases_share_unaligned_accesses_across_pages() {
         let mut ram = vec![0u8; PAGE * 2];
         let mut cpu = Cpu::new();
@@ -360,6 +558,25 @@ mod tests {
     }
 
     #[test]
+    fn erased_flash_tail_is_sparse_and_reads_ff_until_programmed() {
+        let mut flash = vec![0x11; PAGE];
+        let mut cpu = Cpu::new();
+        unsafe { cpu.map_flash(&[0x10000], &mut flash, 0x10000 + 64 * PAGE as u64) };
+        // Reads beyond the resident image return the erased value.
+        assert_eq!(cpu.load(0x10000 + PAGE as u32 + 8, 1), Ok(0xff));
+        assert!(cpu.bus.owned.borrow().is_empty());
+        // Programming the erased tail materializes one writable page.
+        cpu.store(0x10000 + PAGE as u32 + 2, 2, 0x005a).unwrap();
+        assert_eq!(cpu.bus.owned.borrow().len(), 1);
+        assert_eq!(cpu.load(0x10000 + PAGE as u32, 4), Ok(0x005a_ffff));
+        assert_eq!(cpu.load(0x10000 + PAGE as u32 + 4, 1), Ok(0xff));
+        // The resident image and its aliases are untouched.
+        assert_eq!(cpu.load(0x10000, 1), Ok(0x11));
+        cpu.store(0x10000 + 3 * PAGE as u32, 1, 0x22).unwrap();
+        assert_eq!(cpu.bus.owned.borrow().len(), 2);
+    }
+
+    #[test]
     fn peripheral_callbacks_get_page_offsets_and_access_widths() {
         unsafe extern "C" fn read(_: CpuHandle, off: u64, n: u32, ctx: *mut c_void) -> u64 {
             *ctx.cast::<u64>() + off + u64::from(n)
@@ -370,8 +587,11 @@ mod tests {
         let mut register = 0u64;
         let ctx = ptr::from_mut(&mut register).cast();
         let mut cpu = Cpu::new();
+        cpu.mem_map(0x4000, 4096);
+        cpu.mem_unmap(0x4000, 4096);
         cpu.mmio_map(0x4000, 4096, read, ctx, write, ctx);
         cpu.store(0x4004, 2, 0xff001234).unwrap();
+        assert!(cpu.bus.owned.borrow().is_empty());
         assert_eq!(cpu.load(0x4010, 4), Ok(0x1234 + 4 + 2 + 16 + 4));
         assert_eq!(cpu.load(0x5000, 1), Err(6));
     }

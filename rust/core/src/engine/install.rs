@@ -5,23 +5,49 @@ use crate::package::{Package, PackageKind};
 use md5::{Digest, Md5};
 use std::sync::Arc;
 
-// These interfaces and the in-memory message layouts are specific to 3.1.175.
-pub(super) const MKDIR: u64 = 0xc37f69c;
-pub(super) const OPEN: u64 = 0xc37f760;
-pub(super) const WRITE: u64 = 0xc380106;
-pub(super) const CLOSE: u64 = 0xc37eff8;
-const REMOVE_STAGED: u64 = 0xc2c216c;
-const APP_PREPARE: u64 = 0xc2c5848;
-const APP_RECEIVE: u64 = 0xc2c59b0;
-const FACE_PREPARE: u64 = 0xc317c6c;
-const FACE_RECEIVE: u64 = 0xc3181f0;
-const FACE_LOOKUP: u64 = 0xc4562e8;
-// Observe outgoing MiWear replies before serialization, without changing them.
-const APP_READY: u64 = 0xc2c5908;
-const FACE_READY: u64 = 0xc317de8;
-const APP_RESULT: u64 = 0xc2c201a;
-const FACE_RESULT: u64 = 0xc318294;
+// Entry points and outbound reply sites for each verified AP. An installation
+// only succeeds after the guest has registered it or returned a matching reply.
+struct Protocol {
+    remove_staged: u64,
+    app_prepare: u64,
+    app_receive: u64,
+    face_prepare: u64,
+    face_receive: u64,
+    face_lookup: u64,
+    app_ready: u64,
+    face_ready: u64,
+    app_result: u64,
+    face_result: u64,
+}
 
+fn protocol(board: Board) -> &'static Protocol {
+    match board {
+        Board::N67 => &Protocol {
+            remove_staged: 0xc2c216c,
+            app_prepare: 0xc2c5848,
+            app_receive: 0xc2c59b0,
+            face_prepare: 0xc317c6c,
+            face_receive: 0xc3181f0,
+            face_lookup: 0xc4562e8,
+            app_ready: 0xc2c5908,
+            face_ready: 0xc317de8,
+            app_result: 0xc2c201a,
+            face_result: 0xc318294,
+        },
+        Board::P67 => &Protocol {
+            remove_staged: 0xc5469b4,
+            app_prepare: 0xc549d5c,
+            app_receive: 0xc549a34,
+            face_prepare: 0xc5ec94c,
+            face_receive: 0xc5ef3fc,
+            face_lookup: 0xca788e0,
+            app_ready: 0xc549de8,
+            face_ready: 0xc5eca06,
+            app_result: 0xc54a0cc,
+            face_result: 0xc5ef59e,
+        },
+    }
+}
 // Borrow the unused low part of the simulator's existing 64 KiB mailbox.
 pub(super) const BASE: u64 = 0x3000_0000;
 const PATH: u64 = BASE + 0x40;
@@ -70,12 +96,12 @@ impl Engine {
 
     /// Boot readiness is independent of pairing and of the desktop logo animation.
     pub fn install_ready(&self) -> bool {
-        self.state.n67_31175 && self.state.power == PowerState::Running && self.state.installer.ui_started
+        self.state.firmware.full_support() && self.state.power == PowerState::Running && self.state.installer.ui_started
     }
 
     pub fn install_package(&mut self, package: Arc<Package>) -> Result<(), String> {
-        if !self.state.n67_31175 {
-            return Err("安装功能目前仅支持 N67CN 3.1.175 原版固件".into());
+        if !self.state.firmware.full_support() {
+            return Err("请使用已适配的原版固件安装应用或表盘".into());
         }
         if !self.install_ready() {
             return Err("请等待手环启动完成后再安装".into());
@@ -152,8 +178,9 @@ impl Installer {
     }
 }
 
-pub(super) fn configure(uc: &mut Cpu, ud: *mut c_void) {
-    for site in [APP_READY, FACE_READY, APP_RESULT, FACE_RESULT] {
+pub(super) fn configure(uc: &mut Cpu, ud: *mut c_void, board: Board) {
+    let p = protocol(board);
+    for site in [p.app_ready, p.face_ready, p.app_result, p.face_result] {
         add_code(uc, reply_hook, ud, site);
     }
 }
@@ -162,11 +189,12 @@ unsafe extern "C" fn reply_hook(_: CpuHandle, address: u64, _: u32, data: *mut c
     let s = &mut *data.cast::<EngineState>();
     let Some(job) = s.installer.job.as_ref() else { return };
     let ptr = s.ops.reg_read(reg::R0);
-    let offset = match (job.package.kind, job.phase, address) {
-        (PackageKind::QuickApp, Phase::Prepare, APP_READY)
-        | (PackageKind::Watchface, Phase::Prepare, FACE_READY) => 0x10,
-        (PackageKind::Watchface, Phase::Receive, FACE_RESULT) => 0x15,
-        (PackageKind::QuickApp, Phase::Receive | Phase::AwaitApp, APP_RESULT) => {
+    let p = protocol(s.firmware.profile.board);
+    let offset = match (job.package.kind, job.phase) {
+        (PackageKind::QuickApp, Phase::Prepare) if address == p.app_ready => 0x10,
+        (PackageKind::Watchface, Phase::Prepare) if address == p.face_ready => 0x10,
+        (PackageKind::Watchface, Phase::Receive) if address == p.face_result => 0x15,
+        (PackageKind::QuickApp, Phase::Receive | Phase::AwaitApp) if address == p.app_result => {
             let Some(bytes) = s.read_bytes(ptr + 0x14, 4) else { return };
             let name = u32::from_le_bytes(bytes.try_into().unwrap());
             if s.read_c_string(name as u64, 64) != job.package.id.as_bytes() { return; }
@@ -207,6 +235,8 @@ fn message(job: &Job) -> [u8; 0x180] {
 
 impl Job {
     fn call(&self, s: &EngineState) -> Result<(u64, [u64; 3]), String> {
+        let fs = files::vfs(s.firmware.profile.board);
+        let p = protocol(s.firmware.profile.board);
         let path = || format!("/data/mass/{}\0", hex_string(&self.digest));
         let write = |dst, bytes: &[u8]| s.write_bytes(dst, bytes).then_some(())
             .ok_or_else(|| "无法写入模拟器传输缓冲区".to_string());
@@ -215,26 +245,26 @@ impl Job {
                 write(BASE, b"/data/mass\0")?;
                 write(PATH, path().as_bytes())?;
                 write(ID, format!("{}\0", self.package.id).as_bytes())?;
-                (MKDIR, [BASE, 0o777, 0])
+                (fs.mkdir, [BASE, 0o777, 0])
             }
-            Phase::Open => (OPEN, [PATH, 0x406, 0o666]),
+            Phase::Open => (fs.open, [PATH, 0x406, 0o666]),
             Phase::Write => {
                 let end = (self.offset + CHUNK_LEN).min(self.package.bytes.len());
                 write(CHUNK, &self.package.bytes[self.offset..end])?;
-                (WRITE, [self.fd as u64, CHUNK, (end - self.offset) as u64])
+                (fs.write, [self.fd as u64, CHUNK, (end - self.offset) as u64])
             }
-            Phase::Close => (CLOSE, [self.fd as u64, 0, 0]),
+            Phase::Close => (fs.close, [self.fd as u64, 0, 0]),
             Phase::Prepare | Phase::Receive => {
                 write(EVENT, &message(self))?;
                 match (self.package.kind, self.phase == Phase::Prepare) {
-                    (PackageKind::QuickApp, true) => (APP_PREPARE, [EVENT, 0, 0]),
-                    (PackageKind::QuickApp, false) => (APP_RECEIVE, [EVENT, 0, 0]),
-                    (PackageKind::Watchface, true) => (FACE_PREPARE, [EVENT, 0, 0]),
-                    (PackageKind::Watchface, false) => (FACE_RECEIVE, [MESSAGE + 4, 0, 0]),
+                    (PackageKind::QuickApp, true) => (p.app_prepare, [EVENT, 0, 0]),
+                    (PackageKind::QuickApp, false) => (p.app_receive, [EVENT, 0, 0]),
+                    (PackageKind::Watchface, true) => (p.face_prepare, [EVENT, 0, 0]),
+                    (PackageKind::Watchface, false) => (p.face_receive, [MESSAGE + 4, 0, 0]),
                 }
             }
-            Phase::Lookup => (FACE_LOOKUP, [ID, 0, 0]),
-            Phase::Cleanup => (REMOVE_STAGED, [PATH, 0, 0]),
+            Phase::Lookup => (p.face_lookup, [ID, 0, 0]),
+            Phase::Cleanup => (p.remove_staged, [PATH, 0, 0]),
             Phase::AwaitApp => return Err("正在等待快应用安装结果".into()),
         })
     }

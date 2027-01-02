@@ -75,6 +75,8 @@ pub(crate) enum Hook {
     Code(CodeFn),
     Read(AccessFn),
     Write(AccessFn),
+    // A range observer only counts writes; it must never access guest registers.
+    ObserveWrite(unsafe fn(u32, usize, *mut c_void)),
     Interrupt(unsafe extern "C" fn(CpuHandle, u32, *mut c_void)),
     Fault(unsafe extern "C" fn(CpuHandle, i32, u64, u32, i64, *mut c_void) -> bool),
 }
@@ -169,7 +171,7 @@ impl Cpu {
                 self.blocks.invalidate();
             }
             _ => {
-                if matches!(hook, Hook::Read(_) | Hook::Write(_)) {
+                if matches!(hook, Hook::Read(_) | Hook::Write(_) | Hook::ObserveWrite(_)) {
                     for f in &mut self.flags[(lo as usize >> 12)..=(hi as usize >> 12)] {
                         *f |= if matches!(hook, Hook::Read(_)) { 2 } else { 4 };
                     }
@@ -339,9 +341,6 @@ impl Cpu {
         self.blocks = dispatcher;
         self.save_regs();
         result.err().unwrap_or(0)
-    }
-    pub fn execution_stats(&self) -> String {
-        self.blocks.summary()
     }
     // Single-instruction path for hooks, split fetches, IT and reference runs.
     fn single(&mut self, pc: u32) -> Result<(), i32> {

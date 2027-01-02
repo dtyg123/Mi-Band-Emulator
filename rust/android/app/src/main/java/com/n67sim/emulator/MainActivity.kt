@@ -59,6 +59,7 @@ class MainActivity : Activity() {
     private enum class SwitchMode { INSTALL_BASE, USE_ALTERNATE, RESTORE }
     private data class SystemSwitch(val root: File, val mode: SwitchMode)
     private var requestedSystem: SystemSwitch? = null
+    private var firmwareLabel: String? = null
     private var importing = false
     private data class Touch(val x: Int, val y: Int, val code: Int)
     private val touches = ConcurrentLinkedQueue<Touch>()
@@ -110,7 +111,7 @@ class MainActivity : Activity() {
         val controls = LinearLayout(this).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
         controls.addView(statusText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         systemButton = Button(this).apply {
-            text = "系统 .bin"
+            text = "系统"
             isAllCaps = false
             isEnabled = false
             setOnClickListener {
@@ -140,7 +141,7 @@ class MainActivity : Activity() {
                         if (rootDir == null) {
                             postUi {
                                 if (importing || requestedSystem != null) return@postUi
-                                statusText.text = "请导入 N67CN 3.1.175 完整系统 .bin"
+                                statusText.text = "请导入小米手环 9 Pro 完整系统 .bin 或 10 Pro 升级 .zip"
                                 systemButton.isEnabled = true
                                 if (savedInstanceState == null && !isFinishing) showSystems()
                             }
@@ -160,8 +161,11 @@ class MainActivity : Activity() {
                         }
                     }
                     try {
-                        if (request == null) postUi {
-                            if (!importing && requestedSystem == null) systemButton.isEnabled = true
+                        val label = NativeBridge.nativeFirmwareLabel(handle)
+                        postUi {
+                            firmwareLabel = label
+                            statusText.text = "正在启动：$label"
+                            if (request == null && !importing && requestedSystem == null) systemButton.isEnabled = true
                         }
                         // nativeStart only runs the first CPU slice. A later step can
                         // still fail before the guest has produced a usable frame.
@@ -176,7 +180,8 @@ class MainActivity : Activity() {
                                 }
                                 postUi {
                                     requestedSystem = null
-                                    systemButton.text = "系统 .bin"
+                                    Toast.makeText(this@MainActivity, label, Toast.LENGTH_LONG).show()
+                                    systemButton.text = "系统"
                                     systemButton.isEnabled = true
                                 }
                             }
@@ -243,11 +248,12 @@ class MainActivity : Activity() {
                 else -> "当前系统：默认"
             })
             .setMessage(if (base == null) {
-                "请选择你有权使用的 N67CN 3.1.175 完整系统 .bin。首次导入成功后将用作默认系统。"
+                "请选择你有权使用的 9 Pro（N67CN 3.1.175）完整系统 .bin 或 10 Pro（P67CN 3.101.042）原始升级 .zip。首次导入后将用作默认系统。"
             } else {
-                "请选择与 N67CN 3.1.175 兼容的完整系统 .bin。切换成功后会重启手环，当前临时数据将清空。"
+                firmwareLabel?.let { "$it\n\n" }.orEmpty() +
+                    "请选择 9 Pro 完整系统 .bin 或 10 Pro 原始升级 .zip。切换成功后会重启手环，当前临时数据将清空。"
             })
-            .setPositiveButton("导入系统 .bin") { _, _ ->
+            .setPositiveButton("导入系统") { _, _ ->
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
@@ -286,7 +292,7 @@ class MainActivity : Activity() {
                 postUi {
                     importing = false
                     systemButton.isEnabled = true
-                    systemButton.text = "系统 .bin"
+                    systemButton.text = "系统"
                     Toast.makeText(this@MainActivity, "导入失败：${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
@@ -306,7 +312,7 @@ class MainActivity : Activity() {
                         val count = input.read(buffer)
                         if (count < 0) break
                         total += count
-                        check(total <= 128L * 1024 * 1024) { "系统文件过大" }
+                        check(total <= 256L * 1024 * 1024) { "系统文件过大" }
                         output.write(buffer, 0, count)
                     }
                 }

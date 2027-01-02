@@ -13,6 +13,7 @@ object NativeBridge {
 
     /** 启动引擎。返回句柄（0 = 失败，已抛异常）。 */
     external fun nativeStart(root: String): Long
+    external fun nativeFirmwareLabel(handle: Long): String
 
     external fun nativeImportSystem(source: String, guest: String, reference: String)
 

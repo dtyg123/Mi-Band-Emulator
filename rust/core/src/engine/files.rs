@@ -1,7 +1,7 @@
-//! N67CN 3.1.175 NuttX files. All operations run in the guest's UI thread,
+//! NuttX files. All operations run in the guest's UI thread,
 //! serialized with package installation. No guest path becomes a host path.
 use super::{
-    install::{self, BASE, CHUNK, CHUNK_LEN, CLOSE, MKDIR, OPEN, WRITE},
+    install::{self, BASE, CHUNK, CHUNK_LEN}, Board,
     reg, Engine, EngineState,
 };
 use std::{
@@ -14,12 +14,49 @@ use std::{
     time::{Duration, Instant},
 };
 
-const NX_STAT: u64 = 0xc37d0bc; // (path, stat, follow_links), negative errno
-const ERRNO_LOCATION: u64 = 0xc0e4b6c; // N67CN 3.1.175 libc, on the same UI task as open/write/rename
-const READ: u64 = 0xc37f9ea;
-const RENAME: u64 = 0xc37fa24;
-const RMDIR: u64 = 0xc37fd08;
-const UNLINK: u64 = 0xc3800e8;
+// Both ABIs use nx_stat(path, stat, follow_links) with negative errno.
+// POSIX calls and errno_location must execute on the same guest UI thread.
+pub(super) struct Vfs {
+    nx_stat: u64,
+    errno_location: u64,
+    read: u64,
+    rename: u64,
+    rmdir: u64,
+    unlink: u64,
+    pub(super) open: u64,
+    pub(super) close: u64,
+    pub(super) write: u64,
+    pub(super) mkdir: u64,
+}
+
+pub(super) fn vfs(board: Board) -> &'static Vfs {
+    match board {
+        Board::N67 => &Vfs {
+            nx_stat: 0xc37d0bc,
+            errno_location: 0xc0e4b6c,
+            read: 0xc37f9ea,
+            rename: 0xc37fa24,
+            rmdir: 0xc37fd08,
+            unlink: 0xc3800e8,
+            open: 0xc37f760,
+            close: 0xc37eff8,
+            write: 0xc380106,
+            mkdir: 0xc37f69c,
+        },
+        Board::P67 => &Vfs {
+            nx_stat: 0xc1d1df0,
+            errno_location: 0xc1e45bc,
+            read: 0xc1d129c,
+            rename: 0xc1d12e8,
+            rmdir: 0xc1d1648,
+            unlink: 0xc1d2444,
+            open: 0xc1d0a98,
+            close: 0xc1b9e48,
+            write: 0xc1d2640,
+            mkdir: 0xc1d05e8,
+        },
+    }
+}
 const SECOND: u64 = BASE + (CHUNK - BASE) / 2;
 const DIRENT: usize = 98; // d_type, d_name[97]
 pub const USER: &str = "/data/user";
@@ -205,7 +242,7 @@ impl Service {
 impl Engine {
     pub fn request_files(&mut self, request: Request) -> Result<(), String> {
         if !self.install_ready() {
-            return Err("请等待 N67CN 3.1.175 启动完成".into());
+            return Err("请等待手环启动完成".into());
         }
         let installer = &mut self.state.installer;
         if !installer.can_save() || installer.files.busy() || installer.files.result.is_some() {
@@ -307,22 +344,23 @@ impl Job {
     }
 
     fn call(&self, s: &EngineState) -> Result<(u64, [u64; 3]), String> {
+        let fs = vfs(s.firmware.profile.board);
         let path = self.request.path();
         let put = |ptr, data: &[u8]| {
             s.write_bytes(ptr, data).then_some(()).ok_or_else(|| "无法访问手环文件缓冲区".to_string())
         };
         Ok(match self.phase {
-            Phase::Errno => (ERRNO_LOCATION, [0; 3]),
+            Phase::Errno => (fs.errno_location, [0; 3]),
             Phase::Check => {
                 put(BASE, format!("{path}\0").as_bytes())?;
-                (NX_STAT, [BASE, CHUNK, u64::from(!self.request.modifies())])
+                (fs.nx_stat, [BASE, CHUNK, u64::from(!self.request.modifies())])
             }
             Phase::Destination => {
                 let (Request::Rename(_, name) | Request::ReplaceByRename(_, name)) = &self.request else {
                     unreachable!()
                 };
                 put(SECOND, format!("{}\0", child(path.rsplit_once('/').unwrap().0, name)?).as_bytes())?;
-                (NX_STAT, [SECOND, CHUNK, 0])
+                (fs.nx_stat, [SECOND, CHUNK, 0])
             }
             Phase::Open => {
                 if let Some(staging) = &self.staging {
@@ -336,32 +374,32 @@ impl Job {
                     Request::Read(_) if self.stream => 0x441, // O_RDONLY | O_NONBLOCK | O_CLOEXEC
                     _ => 0x401,
                 };
-                (OPEN, [BASE, flags, 0o600])
+                (fs.open, [BASE, flags, 0o600])
             }
             Phase::Transfer => match &self.request {
                 Request::Import(_, data) => {
                     let start = self.offset as usize;
                     let n = (data.len() - start).min(CHUNK_LEN);
                     put(CHUNK, &data[start..start + n])?;
-                    (WRITE, [self.fd, CHUNK, n as u64])
+                    (fs.write, [self.fd, CHUNK, n as u64])
                 }
                 Request::Upload { source, .. } => {
                     let n = (source.size - self.offset).min(CHUNK_LEN as u64) as usize;
                     let mut buf = vec![0; n];
                     source.read_chunk(self.offset, &mut buf)?;
                     put(CHUNK, &buf)?;
-                    (WRITE, [self.fd, CHUNK, n as u64])
+                    (fs.write, [self.fd, CHUNK, n as u64])
                 }
-                Request::List(_) => (READ, [self.fd, CHUNK, DIRENT as u64]),
-                _ => (READ, [self.fd, CHUNK, CHUNK_LEN as u64]),
+                Request::List(_) => (fs.read, [self.fd, CHUNK, DIRENT as u64]),
+                _ => (fs.read, [self.fd, CHUNK, CHUNK_LEN as u64]),
             },
-            Phase::Close => (CLOSE, [self.fd, 0, 0]),
-            Phase::Commit => (RENAME, [BASE, SECOND, 0]),
-            Phase::Cleanup => (UNLINK, [BASE, 0, 0]),
+            Phase::Close => (fs.close, [self.fd, 0, 0]),
+            Phase::Commit => (fs.rename, [BASE, SECOND, 0]),
+            Phase::Cleanup => (fs.unlink, [BASE, 0, 0]),
             Phase::Change => match self.request {
-                Request::CreateDir(_) => (MKDIR, [BASE, 0o755, 0]),
-                Request::Rename(..) | Request::ReplaceByRename(..) => (RENAME, [BASE, SECOND, 0]),
-                Request::Delete(_, dir) => (if dir { RMDIR } else { UNLINK }, [BASE, 0, 0]),
+                Request::CreateDir(_) => (fs.mkdir, [BASE, 0o755, 0]),
+                Request::Rename(..) | Request::ReplaceByRename(..) => (fs.rename, [BASE, SECOND, 0]),
+                Request::Delete(_, dir) => (if dir { fs.rmdir } else { fs.unlink }, [BASE, 0, 0]),
                 _ => unreachable!(),
             },
         })

@@ -105,6 +105,8 @@ impl Installer {
                 }
             });
             if self.pending.is_some() {
+                // The file picker replies on a channel without waking egui.
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
                 ui.label("正在选择或读取安装包…");
                 return;
             }
@@ -162,8 +164,8 @@ pub(crate) fn pick_system() -> Result<Option<PathBuf>, String> {
     #[cfg(not(windows))]
     {
         Ok(rfd::FileDialog::new()
-            .set_title("导入手环系统 .bin")
-            .add_filter("手环系统", &["bin", "BIN"])
+            .set_title("导入手环固件 .bin / .zip")
+            .add_filter("手环系统", &["bin", "BIN", "zip", "ZIP"])
             .pick_file())
     }
 }
@@ -178,9 +180,9 @@ fn pick_windows(system: bool) -> Result<Option<PathBuf>, String> {
     let mut buffer = vec![0u16; 32768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        lpstrTitle: if system { windows_sys::w!("导入手环系统 .bin") }
+        lpstrTitle: if system { windows_sys::w!("导入手环固件 .bin / .zip") }
             else { windows_sys::w!("选择快应用或表盘安装包") },
-        lpstrFilter: if system { windows_sys::w!("手环系统 (*.bin)\0*.bin\0") }
+        lpstrFilter: if system { windows_sys::w!("手环固件 (*.bin;*.zip)\0*.bin;*.zip\0") }
             else { windows_sys::w!("快应用与表盘 (*.rpk;*.face;*.bin)\0*.rpk;*.face;*.bin\0所有文件 (*.*)\0*.*\0") },
         nFilterIndex: 1,
         lpstrFile: buffer.as_mut_ptr(),

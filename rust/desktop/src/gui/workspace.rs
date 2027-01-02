@@ -14,9 +14,9 @@ const BAR_BG: Color32 = Color32::from_rgb(25, 30, 38);
 const ACCENT: Color32 = Color32::from_rgb(117, 212, 255);
 
 pub(crate) fn run_gui(project: Project, image: Image, log: LogBuffer) -> eframe::Result<()> {
-    let font = std::fs::read(project.root.join("guest/system/font/MiSans-Medium.ttf"))
-        .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
-    let title = format!("{} · 手环模拟器", project.model);
+    let font = n67_core::engine::static_font(&project.root.join("guest/system/font/MiSans-Medium.ttf"))
+        .ok_or_else(|| eframe::Error::AppCreation("缺少 guest/system/font/MiSans-Medium.ttf".into()))?;
+    let title = format!("{} · 手环模拟器", project.firmware.profile.name);
     let options = NativeOptions {
         viewport: ViewportBuilder::default()
             .with_drag_and_drop(true)
@@ -55,19 +55,19 @@ impl Tab {
     fn spawn(project: &Project, id: u64, image: Option<Image>, log: LogBuffer, ctx: &Context) -> std::io::Result<Self> {
         let (hub, events) = GuiHub::for_device(id, log);
         hub.set_repaint_ctx(ctx.clone());
-        let mut app = SimulatorApp::new(hub.clone(), project.model == "P67CN");
+        let mut app = SimulatorApp::new(hub.clone(), project.firmware.clone());
         app.startup = project.startup.clone();
         let requests = if id == 1 && env::var("N67_TEMPORARY").as_deref() == Ok("1") {
             app.in_session = true;
             app.reset_display();
             None
         } else {
-            let (picker, requests) = Picker::new(&project.root, project.model, project.id);
+            let (picker, requests) = Picker::new(&project.root, &project.firmware);
             app.picker = Some(picker);
             Some(requests)
         };
         let worker_project = project.clone();
-        hub.log.push(false, &format!("手环 {id} · {}", project.model));
+        hub.log.push(false, &format!("手环 {id} · {}", project.firmware));
         let worker = thread::Builder::new().name(format!("band-{id}")).spawn(move || {
             crate::logged(&hub.log, || {
                 let result = crate::run_sessions(worker_project, &hub, events, image, requests);
@@ -146,7 +146,7 @@ impl Workspace {
         old.handle_pointer(PointerAction::Gone, Pos2::ZERO, Rect::NOTHING);
         ctx.memory_mut(|m| m.stop_text_input());
         self.active = index;
-        ctx.send_viewport_cmd(ViewportCommand::Title(format!("{} · 手环模拟器", self.tabs[index].project.model)));
+        ctx.send_viewport_cmd(ViewportCommand::Title(format!("{} · 手环模拟器", self.tabs[index].project.firmware.profile.name)));
         self.strip.reveal = true;
         let app = &mut self.tabs[index].app;
         app.hub.visible.store(true, Ordering::Relaxed);
@@ -378,7 +378,7 @@ mod tests {
     }
 
     fn test_project() -> Project {
-        Project { root: ".".into(), source: None, startup: Default::default(), model: "N67CN", id: (0, 0), files: None }
+        Project { root: ".".into(), source: None, startup: Default::default(), firmware: n67_core::firmware::N67.reference(), files: None }
     }
 
     pub(super) fn boards() -> (Workspace, Vec<mpsc::Receiver<GuiEvent>>) {
@@ -387,7 +387,7 @@ mod tests {
             let (mut hub, rx) = GuiHub::new();
             receivers.push(rx);
             hub.id = id;
-            let mut app = SimulatorApp::new(hub, false);
+            let mut app = SimulatorApp::new(hub, n67_core::firmware::N67.reference());
             app.in_session = true;
             Tab { project: test_project(), import: Default::default(), app, panel: Default::default(), worker: None, failure: None }
         }).collect();

@@ -4,11 +4,11 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichTex
 use n67_core::engine::{snapshot::DeviceState, CompanionLink as Link};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub fn install_font(ctx: &egui::Context, bytes: Vec<u8>) {
+pub fn install_font(ctx: &egui::Context, bytes: &'static [u8]) {
     let mut fonts = FontDefinitions::empty();
     fonts
         .font_data
-        .insert("MiSans".into(), FontData::from_owned(bytes).into());
+        .insert("MiSans".into(), FontData::from_static(bytes).into());
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         fonts.families.insert(family, vec!["MiSans".into()]);
     }
@@ -20,7 +20,7 @@ pub fn install_test_font(ctx: &egui::Context) {
     // Use egui's built-in test fonts on a clean checkout.
     let path = "../../guest/system/font/MiSans-Medium.ttf";
     if std::path::Path::new(path).is_file() {
-        install_font(ctx, std::fs::read(path).unwrap());
+        install_font(ctx, n67_core::engine::static_font(std::path::Path::new(path)).unwrap());
     }
 }
 
@@ -57,6 +57,7 @@ pub struct DeviceSettings {
     pending_time: Option<(Instant, TimeSetting)>,
     battery_bridge: bool,
     custom_battery: u8,
+    battery_charging: bool,
 }
 
 impl Default for DeviceSettings {
@@ -76,6 +77,8 @@ impl DeviceSettings {
             pending_time: None,
             battery_bridge: device.battery.is_none(),
             custom_battery: device.battery.unwrap_or(80),
+            battery_charging: device.charging
+                && device.battery.is_some_and(|percent| percent < 100),
         }
     }
 
@@ -122,9 +125,19 @@ impl DeviceSettings {
     pub fn battery_setting(&self) -> crate::gui::BatterySetting {
         if self.battery_bridge {
             crate::gui::BatterySetting::Host
+        } else if self.battery_charging && self.custom_battery < 100 {
+            crate::gui::BatterySetting::Charging(self.custom_battery)
         } else {
             crate::gui::BatterySetting::Custom(self.custom_battery)
         }
+    }
+
+    pub fn sync_battery(&mut self, percent: u8, charging: bool) {
+        if self.battery_bridge {
+            return;
+        }
+        self.custom_battery = percent.min(100);
+        self.battery_charging = charging && self.custom_battery < 100;
     }
 
     pub fn show_time(&mut self, ui: &mut Ui) {
@@ -166,13 +179,28 @@ impl DeviceSettings {
 
     pub fn show_battery(&mut self, ui: &mut Ui) {
         section(ui, "手环电量", |ui| {
-            ui.checkbox(&mut self.battery_bridge, "跟随系统电量");
+            if ui.checkbox(&mut self.battery_bridge, "跟随系统电量").changed()
+                && self.battery_bridge
+            {
+                self.battery_charging = false;
+            }
             if !self.battery_bridge {
                 ui.spacing_mut().slider_width = ui.available_width() - 64.;
                 ui.add(egui::Slider::new(&mut self.custom_battery, 0..=100).suffix("%"));
+                if self.custom_battery >= 100 {
+                    self.battery_charging = false;
+                }
+                ui.add_enabled(
+                    self.custom_battery < 100,
+                    egui::Checkbox::new(&mut self.battery_charging, "模拟充电"),
+                );
+                if self.battery_charging {
+                    ui.weak("每 5 秒增加 1%，到 100% 后自动停止。");
+                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+                }
             }
         });
-        ui.weak("存档会保留电量设置。");
+        ui.weak("存档会保留电量和模拟充电设置。");
     }
 }
 
@@ -232,7 +260,7 @@ impl Companion {
         }
     }
 
-    pub fn show_connection(&mut self, ui: &mut Ui, pending: bool) {
+    pub fn show_connection(&mut self, ui: &mut Ui, name: &str, pending: bool) {
         section(ui, "小米运动健康", |ui| {
             let (status, color) = match self.link {
                 _ if pending => ("等待手环响应…", Color32::LIGHT_BLUE),
@@ -242,7 +270,7 @@ impl Companion {
                 Link::Connected => ("已模拟连接", Color32::LIGHT_GREEN),
             };
             ui.horizontal(|ui| {
-                ui.label("小米手环 9 Pro");
+                ui.label(name);
                 ui.colored_label(color, status);
             });
             match self.link {
@@ -494,7 +522,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| match label {
-                        "发起模拟配对" => c.show_connection(ui, false),
+                        "发起模拟配对" => c.show_connection(ui, "小米手环 10 Pro", false),
                         _ => c.show_activity(ui, false),
                     },
                 )
@@ -608,7 +636,8 @@ mod tests {
         c.edit_time(Some(123), true);
         c.battery_bridge = false;
         c.custom_battery = 42;
+        c.battery_charging = true;
         assert_eq!(c.take_time_update(false), Some(TimeSetting::Custom(123)));
-        assert_eq!(c.battery_setting(), crate::gui::BatterySetting::Custom(42));
+        assert_eq!(c.battery_setting(), crate::gui::BatterySetting::Charging(42));
     }
 }

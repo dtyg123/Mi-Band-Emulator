@@ -183,7 +183,11 @@ impl Manager {
     }
 
     /// Returns true when the user wants to see the other simulator tools.
-    pub(super) fn show(&mut self, ui: &mut Ui, hub: &GuiHub) -> bool {
+    pub(super) fn show(&mut self, ui: &mut Ui, hub: &GuiHub, board: n67_core::firmware::Board) -> bool {
+        let system = match board {
+            n67_core::firmware::Board::N67 => "/system",
+            n67_core::firmware::Board::P67 => "/resource",
+        };
         ui.spacing_mut().item_spacing = egui::vec2(5., 6.);
         ui.spacing_mut().button_padding = egui::vec2(7., 5.);
         self.poll(hub);
@@ -203,7 +207,7 @@ impl Manager {
                         }
                         ui.menu_button("常用目录", |ui| {
                             for (name, path) in
-                                [("用户", USER), ("数据", "/data"), ("系统", "/system"), ("临时", "/tmp")]
+                                [("用户", USER), ("数据", "/data"), ("系统", system), ("临时", "/tmp")]
                             {
                                 if ui.button(format!("{name}   {path}")).clicked() {
                                     ui.close();
@@ -724,7 +728,7 @@ mod tests {
                 ..Default::default()
             };
             let output = ctx.run_ui(input, |ui| {
-                manager.show(ui, &hub);
+                manager.show(ui, &hub, n67_core::firmware::Board::P67);
             });
             output
                 .shapes

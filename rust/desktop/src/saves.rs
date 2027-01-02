@@ -254,13 +254,15 @@ fn default_save_dir(root: &Path, exe: Option<&Path>) -> PathBuf {
 }
 
 impl Picker {
-    pub fn new(root: &Path, model: &'static str, (len, crc): (u64, u32)) -> (Self, Receiver<Request>) {
+    pub fn new(root: &Path, firmware: &n67_core::firmware::Firmware) -> (Self, Receiver<Request>) {
+        let (len, crc) = firmware.id;
+        let code = firmware.profile.code;
         let base = std::env::var_os("N67_SAVE_DIR").filter(|s| !s.is_empty()).map(PathBuf::from)
             .unwrap_or_else(|| default_save_dir(root, std::env::current_exe().ok().as_deref()));
-        let library = Library(base.join(format!("{model}-{len}-{crc:08x}")));
+        let library = Library(base.join(format!("{code}-{len}-{crc:08x}")));
         let (tx, rx) = mpsc::channel();
         let picker = Self {
-            model, library, entries: Vec::new(), view: Startup::new(), error: None, tx, pending: None,
+            model: firmware.profile.name, library, entries: Vec::new(), view: Startup::new(), error: None, tx, pending: None,
         };
         (picker, rx)
     }
@@ -490,9 +492,19 @@ mod tests {
     }
 
     #[test]
+    fn display_names_do_not_change_existing_firmware_directories() {
+        use n67_core::firmware::{N67, P67};
+        for (p, folder) in [(&N67, "N67CN-7774696-32f59155"), (&P67, "P67CN-13795552-66d8ba35")] {
+            let (picker, _) = Picker::new(Path::new("."), &p.reference());
+            assert_eq!(picker.model, p.name);
+            assert!(picker.library.0.ends_with(folder));
+        }
+    }
+
+    #[test]
     fn temporary_request_does_not_create_a_save_and_cancel_releases_the_name() {
         let temp = Temp::new();
-        let (mut picker, requests) = Picker::new(&temp.0.0, "N67CN", (0, 0));
+        let (mut picker, requests) = Picker::new(&temp.0.0, &n67_core::firmware::N67.reference());
         let dir = temp.0.0.join("test-device");
         picker.library = Library(dir.clone());
         picker.apply(Action::Temporary).unwrap();

@@ -34,8 +34,7 @@ struct Project {
     root: PathBuf,
     source: Option<PathBuf>,
     startup: PathBuf,
-    model: &'static str,
-    id: (u64, u32),
+    firmware: n67_core::firmware::Firmware,
     // The startup animation and subsequent boots still need the extracted system.
     files: Option<std::sync::Arc<import::Session>>,
 }
@@ -117,7 +116,7 @@ fn ensure_guest(root: &Path, source: &mut Option<PathBuf>) -> Result<bool, Strin
     let file = if let Some(file) = firmware.or_else(|| source.take()) {
         file
     } else if ["N67_BATCH", "N67_AUTOCLOSE_MS", "N67_TEMPORARY"].iter().any(|k| env::var_os(k).is_some()) {
-        return Err("缺少基础系统，请传入 N67CN 3.1.175 完整系统 .bin".into());
+        return Err("请选择小米手环 9 Pro 完整系统 .bin 或 10 Pro 原始升级 .zip".into());
     } else {
         let Some(file) = installer::pick_system()? else { return Ok(false) };
         file
@@ -126,25 +125,14 @@ fn ensure_guest(root: &Path, source: &mut Option<PathBuf>) -> Result<bool, Strin
     Ok(true)
 }
 
-// The list of compatible saves and the board must refer to identical AP bytes.
-fn prepare_image(root: &Path, source: Option<&Path>, skip_layout: bool) -> Result<(import::Image, Option<import::Session>), String> {
-    let (mut image, files) = import::prepare(root, source, skip_layout)?;
-    if image.ap.is_none() {
-        image.ap = Some(std::fs::read(root.join("guest/data/ota/app/vela_ap.bin"))
-            .map_err(|e| format!("读取内置固件失败：{e}"))?);
-    }
-    Ok((image, files))
-}
-
 impl Project {
     fn load(root: PathBuf, source: Option<PathBuf>, skip_layout: bool) -> Result<(Self, import::Image), String> {
-        let (image, files) = prepare_image(&root, source.as_deref(), skip_layout)?;
-        let p67 = image.resource.is_some();
+        let (image, files) = import::prepare(&root, source.as_deref(), skip_layout)?;
+        println!("已识别固件：{}", image.firmware);
         let project = Self {
             root, source,
-            startup: if p67 { PathBuf::new() } else { image.system.join("image/startup") },
-            model: if p67 { "P67CN" } else { "N67CN" },
-            id: Engine::firmware_id(image.ap.as_deref().unwrap()),
+            startup: image.system.join("image/startup"),
+            firmware: image.firmware.clone(),
             files: files.map(std::sync::Arc::new),
         };
         Ok((project, image))
@@ -155,11 +143,11 @@ impl Project {
             // A full BIN was unpacked once into a private session directory.
             files.image()?
         } else {
-            let (image, files) = prepare_image(&self.root, self.source.as_deref(), env::var_os("N67_SKIP_LAYOUT").is_some())?;
+            let (image, files) = import::prepare(&self.root, self.source.as_deref(), env::var_os("N67_SKIP_LAYOUT").is_some())?;
             if files.is_some() { return Err("系统文件已更改，请重新导入。".into()); }
             image
         };
-        if Engine::firmware_id(image.ap.as_deref().unwrap()) != self.id {
+        if image.firmware.id != self.firmware.id || image.firmware.profile.code != self.firmware.profile.code {
             return Err("固件已更改，请重新打开启动器。".into());
         }
         Ok(image)
@@ -260,7 +248,7 @@ fn create_engine(root: &Path, image: import::Image, log_path: Option<PathBuf>) -
 
     Engine::new(EngineConfig {
         firmware_bin: firmware,
-        imported_ap: image.ap,
+        imported_ap: Some(image.ap),
         nand_image,
         font_ttf: font,
         log_path,
@@ -424,6 +412,9 @@ fn run_engine(
                 GuiEvent::Battery(BatterySetting::Custom(percent)) => {
                     engine.set_battery_bridge(Some(percent))
                 }
+                GuiEvent::Battery(BatterySetting::Charging(percent)) => {
+                    engine.set_battery(Some(percent), true)
+                }
             }
         }
         if engine.power_state() == PowerState::Off {
@@ -503,6 +494,7 @@ fn run_engine(
             hub.set_install_status(InstallStatus::Failed(format!("手环引擎停止：{reason}")));
             return Err(reason);
         }
+        hub.set_battery_state(engine.battery_state());
         let mut save_now = false;
         if let Some(result) = engine.take_file_result() {
             save_now = matches!(result, Ok(n67_core::engine::files::Reply::Changed));

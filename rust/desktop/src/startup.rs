@@ -69,7 +69,7 @@ fn band_preview(ui: &mut Ui, height: f32) {
     painter.rect_filled(rect(48., 86.), 22, Color32::from_rgb(12, 18, 26));
     let stroke = Stroke::new(2.6 * scale, ACCENT);
     let arc = (0..=36).map(|i| {
-        let angle = std::f32::consts::PI * (i as f32 / 22. - 0.318);
+        let angle = (i as f32 * (180.0 / 22.0) - 57.24).to_radians();
         center + egui::Vec2::angled(angle) * (12. * scale)
     }).collect();
     painter.add(egui::Shape::line(arc, stroke));

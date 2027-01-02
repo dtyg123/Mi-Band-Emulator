@@ -11,6 +11,7 @@ pub mod bluetooth;
 pub mod diagnostics;
 pub mod engine;
 pub mod extract;
+pub mod firmware;
 mod cpu;
 pub mod font;
 pub mod import;

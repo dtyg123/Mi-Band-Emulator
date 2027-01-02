@@ -25,18 +25,15 @@ impl Tab {
         }
         match files {
             [file] => self.load_system(Some(file.path().to_owned())),
-            _ => self.import.error = Some("请一次只拖入一个系统 .bin 文件".into()),
+            _ => self.import.error = Some("请一次只拖入一个系统 .bin 或 .zip 文件".into()),
         }
     }
 
     fn load_system(&mut self, source: Option<PathBuf>) {
         if let Some(path) = &source {
-            if !path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("bin"))
-            {
+            if !n67_core::import::is_system_file(path) {
                 self.import.error =
-                    Some("请选择系统 .bin 文件。表盘请在开机后按 F10 安装。".into());
+                    Some("请选择系统 .bin 或 .zip 文件。表盘请在开机后按 F10 安装。".into());
                 return;
             }
         }
@@ -83,7 +80,7 @@ impl Tab {
                     *self = tab;
                     ui.ctx().send_viewport_cmd(ViewportCommand::Title(format!(
                         "{} · 手环模拟器",
-                        self.project.model
+                        self.project.firmware.profile.name
                     )));
                 }
                 Err(e) => self.import.error = Some(format!("导入失败：{e}")),
@@ -100,10 +97,10 @@ impl Tab {
                 ui.horizontal(|ui| {
                     if ui
                         .add_sized(
-                            [132., 30.],
-                            egui::Button::new(RichText::new("导入系统 .bin").color(super::ACCENT)),
+                            [96., 30.],
+                            egui::Button::new(RichText::new("导入固件").color(super::ACCENT)),
                         )
-                        .on_hover_text("选择或拖入一个手环系统 .bin，仅更换当前标签的系统")
+                        .on_hover_text("选择或拖入 .bin 或升级 .zip，自动识别型号，仅更换当前标签的系统")
                         .clicked()
                     {
                         match crate::installer::pick_system() {
@@ -115,12 +112,15 @@ impl Tab {
                     if self.project.source.is_some() && ui.button("恢复默认").clicked() {
                         self.load_system(None);
                     }
+                    let fw = &self.project.firmware;
+                    ui.label(format!("{} {} · {}", fw.profile.code, fw.version, fw.support().label()))
+                        .on_hover_text(fw.to_string());
                     if let Some(path) = &self.project.source {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        ui.add(egui::Label::new(format!("当前：{name}")).truncate())
+                        ui.add(egui::Label::new(name.as_ref()).truncate())
                             .on_hover_text(path.display().to_string());
                     } else {
-                        ui.weak("默认系统 · 可拖入 .bin 文件");
+                        ui.add(egui::Label::new("可拖入 .bin / .zip").truncate());
                     }
                 });
                 if let Some(error) = &self.import.error {

@@ -2,7 +2,7 @@ use crc32fast::Hasher;
 use md5::{Digest, Md5};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
 
@@ -44,22 +44,36 @@ pub fn extract_to(firmware: &Path, guest_dir: &Path) -> Result<(), String> {
 }
 
 fn extract_checked(firmware: &Path, guest_dir: &Path, reference: Option<&Path>) -> Result<(), String> {
-    let file = fs::File::open(firmware).map_err(|e| format!("无法打开 {}：{e}", firmware.display()))?;
+    let mut file = fs::File::open(firmware).map_err(|e| format!("无法打开 {}：{e}", firmware.display()))?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic).map_err(|e| format!("系统包文件头不完整：{e}"))?;
+    if &magic == b"PK\x03\x04" {
+        return crate::import::install_p67(firmware, guest_dir, None);
+    }
+    file.rewind().map_err(|e| e.to_string())?;
     let limit = if reference.is_some() { 128 * 1024 * 1024 } else { BASE_BYTES };
     let mut data = Vec::new();
     file.take(limit + 1).read_to_end(&mut data).map_err(|e| format!("读取系统包失败：{e}"))?;
     if data.len() as u64 == BASE_BYTES && format!("{:x}", Md5::digest(&data)) == EXPECTED_MD5 {
         return unpack(&data, guest_dir, false);
     }
+    if !data.starts_with(b"`ZZ~") {
+        return crate::import::install_p67(firmware, guest_dir, Some(data));
+    }
     let Some(base) = reference.filter(|base| has_system(base)) else {
-        return Err("请选择 N67CN 3.1.175 完整系统 .bin，单独的 AP、表盘或其他版本无法作为基础系统".into());
+        return Err("基础系统校验失败，请选择小米手环 9 Pro（N67CN 3.1.175）完整系统 .bin".into());
     };
     if data.len() as u64 > limit { return Err("系统文件超过 128 MiB".into()); }
     // An alternate package may provide only system resources and the AP, never user data.
     unpack(&data, guest_dir, true)?;
     let read_ap = |dir: &Path| fs::read(dir.join("data/ota/app/vela_ap.bin"))
         .map_err(|e| format!("无法读取系统包中的 AP：{e}"));
-    crate::import::compatible(&read_ap(guest_dir)?, &read_ap(base)?)
+    let ap = read_ap(guest_dir)?;
+    let info = crate::firmware::identify(&ap)?;
+    if info.profile.romfs.is_some() {
+        return Err(format!("已识别 {}，此平台需要小米手环 9 Pro 完整系统 .bin", info.profile.name));
+    }
+    crate::import::compatible(&ap, &read_ap(base)?)
 }
 
 pub fn unpack(data: &[u8], guest_dir: &Path, imported: bool) -> Result<(), String> {

@@ -27,6 +27,7 @@ use eframe::{
     },
     App, NativeOptions,
 };
+use n67_core::firmware::{Board, Firmware, Support};
 use n67_core::engine::{InstallStatus, PowerAction, PowerState};
 
 mod workspace;
@@ -60,10 +61,7 @@ fn defer_blank(tap: Option<Instant>, blank: Option<Instant>, now: Instant) -> bo
 /// Latest complete BGR frame produced by the firmware engine.
 #[derive(Debug)]
 pub struct FrameBuf {
-    /// Tightly packed BGR bytes, row-major, exactly FRAME_BYTES long.
-    pub bgr: Vec<u8>,
-    /// Shared producer frame backing `bgr`; pointer equality lets repeated
-    /// publishes of the same immutable engine frame return in O(1).
+    /// Immutable BGR pixels, shared with the producer and displayed frame.
     shared: Option<Arc<Vec<u8>>>,
     /// Monotonically increasing producer sequence number.
     pub seq: u64,
@@ -76,7 +74,6 @@ pub struct FrameBuf {
 impl Default for FrameBuf {
     fn default() -> Self {
         Self {
-            bgr: vec![0; FRAME_BYTES],
             shared: None,
             seq: 0,
             power: PowerState::Running,
@@ -97,6 +94,7 @@ pub enum TimeSetting {
 pub enum BatterySetting {
     Host,
     Custom(u8),
+    Charging(u8),
 }
 
 /// Event sent from the GUI thread to the firmware engine.
@@ -122,6 +120,7 @@ pub enum GuiEvent {
 struct CompanionFeedback {
     pending: usize,
     finding: bool,
+    battery: Option<(u8, bool)>,
 }
 
 #[derive(Debug, Default)]
@@ -199,14 +198,13 @@ impl GuiHub {
         {
             return;
         }
-        if frame.install_ready == install_ready && frame.bgr == *bgr {
+        if frame.install_ready == install_ready && frame.shared.as_deref() == Some(bgr.as_ref()) {
             frame.shared = Some(bgr);
             return;
         }
         frame.blank_since = (install_ready && bgr.iter().all(|&v| v == 0)).then(Instant::now);
         frame.install_ready = install_ready;
         frame.seq = frame.seq.wrapping_add(1);
-        frame.bgr = bgr.as_ref().clone();
         frame.shared = Some(bgr);
         drop(frame);
 
@@ -256,7 +254,6 @@ impl GuiHub {
             frame.blank_since = None;
         }
         if matches!(power, PowerState::Off | PowerState::Restarting) {
-            frame.bgr.fill(0);
             frame.shared = None;
             frame.seq += 1;
             frame.cleared_at = frame.seq;
@@ -268,6 +265,20 @@ impl GuiHub {
         }
         drop(frame);
         self.request_repaint();
+    }
+
+    pub fn set_battery_state(&self, battery: Option<(u8, bool)>) {
+        let mut feedback = self.feedback.lock().unwrap();
+        if feedback.battery == battery {
+            return;
+        }
+        feedback.battery = battery;
+        drop(feedback);
+        self.request_repaint();
+    }
+
+    pub(super) fn battery_state(&self) -> Option<(u8, bool)> {
+        self.feedback.lock().unwrap().battery
     }
 
     pub fn finish_files(&self, result: n67_core::engine::files::Response) {
@@ -363,17 +374,15 @@ enum Tool {
 }
 
 // The same menu defines the visible controls, their order and their shortcuts.
-fn tools(p67: bool) -> &'static [(Tool, &'static str, Key)] {
-    const POWER: (Tool, &str, Key) = (Tool::Power, "电源", Key::F7);
-    if p67 {
-        // P67 has no companion, RTC or battery hooks.
-        &[POWER]
-    } else {
-        &[
-            (Tool::Connection, "模拟连接", Key::F6), POWER,
-            (Tool::Activity, "运动数据", Key::F8), (Tool::Time, "时间", Key::F9),
-            (Tool::Install, "应用与表盘", Key::F10), (Tool::Files, "文件管理", Key::F12),
-        ]
+fn tools(support: Support) -> &'static [(Tool, &'static str, Key)] {
+    const ALL: &[(Tool, &str, Key)] = &[
+        (Tool::Connection, "模拟连接", Key::F6), (Tool::Power, "电源", Key::F7),
+        (Tool::Activity, "运动数据", Key::F8), (Tool::Time, "时间", Key::F9),
+        (Tool::Install, "应用与表盘", Key::F10), (Tool::Files, "文件管理", Key::F12),
+    ];
+    match support {
+        Support::Full => ALL,
+        Support::Compatible => &ALL[..4], // No native installer or file hooks.
     }
 }
 
@@ -396,7 +405,7 @@ pub(super) fn action(ui: &mut Ui, label: &str) -> bool {
 }
 
 struct SimulatorApp {
-    p67: bool,
+    firmware: Firmware,
     picker: Option<crate::saves::Picker>,
     in_session: bool,
     save_name: Option<String>,
@@ -410,7 +419,7 @@ struct SimulatorApp {
     installer: crate::installer::Installer,
     files: crate::files::Manager,
     hub: GuiHub,
-    previous: Vec<u8>,
+    previous: Arc<Vec<u8>>,
     skip_boot: bool,
     waiting_for_ui: Option<Instant>,
     boot_fade: Option<BootFade>,
@@ -437,9 +446,8 @@ enum PointerAction {
 }
 
 impl SimulatorApp {
-    fn new(hub: GuiHub, p67: bool) -> Self {
+    fn new(hub: GuiHub, firmware: Firmware) -> Self {
         Self {
-            p67,
             picker: None,
             in_session: false,
             save_name: None,
@@ -447,13 +455,14 @@ impl SimulatorApp {
             startup: Default::default(),
             power: PowerState::Running,
             cleared_at: 0,
-            active_tool: Some(tools(p67)[0].0),
+            active_tool: Some(tools(firmware.support())[0].0),
+            firmware,
             companion: Default::default(),
             device: Default::default(),
             installer: Default::default(),
             files: Default::default(),
             hub,
-            previous: Vec::new(),
+            previous: Arc::default(),
             skip_boot: std::env::var("N67_SKIP_BOOT").as_deref() != Ok("0"),
             waiting_for_ui: None,
             boot_fade: None,
@@ -489,7 +498,7 @@ impl SimulatorApp {
             if !std::mem::take(&mut self.hub.saves.lock().unwrap().returned) { return; }
             // Release session-only UI state, including package previews, old
             // textures and pointer gestures, before showing the next device.
-            let mut app = Self::new(self.hub.clone(), self.p67);
+            let mut app = Self::new(self.hub.clone(), self.firmware.clone());
             app.startup = std::mem::take(&mut self.startup);
             app.picker = self.picker.take();
             app.picker.as_mut().unwrap().reset();
@@ -543,7 +552,7 @@ impl SimulatorApp {
         self.hub.take_files();
         self.texture = None;
         self.scroll = None;
-        self.previous.clear();
+        self.previous = Arc::default();
         self.primary_down = false;
         self.press_origin = None;
         self.last_tap = None;
@@ -551,8 +560,8 @@ impl SimulatorApp {
         self.pending_drag_frame = false;
         self.boot_fade = None;
         self.waiting_for_ui = None;
-        if self.p67 || self.power != PowerState::Running { return; }
-        if self.skip_boot && self.companion.state().0 != n67_core::engine::CompanionLink::Unpaired {
+        if self.firmware.profile.board == Board::P67 || self.power != PowerState::Running { return; }
+        if self.firmware.full_support() && self.skip_boot && self.companion.state().0 != n67_core::engine::CompanionLink::Unpaired {
             self.waiting_for_ui = Some(Instant::now());
             return;
         }
@@ -613,7 +622,8 @@ impl SimulatorApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(if self.save_name.is_some() { "模拟器工具" } else { "临时启动 · 不保存" }).size(17.));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(if self.p67 { "P67CN" } else { "N67CN" }).color(Color32::from_gray(155)));
+                        ui.label(RichText::new(self.firmware.profile.code).color(Color32::from_gray(155)))
+                            .on_hover_text(self.firmware.to_string());
                         if self.waiting_for_ui.is_some() { ui.weak("正在恢复表盘…"); }
                     });
                 });
@@ -654,12 +664,12 @@ impl SimulatorApp {
                 }
                 // Give the file list the full sidebar and keep its navigation outside the scroll area.
                 if self.active_tool == Some(Tool::Files) && self.hub.frame.lock().unwrap().install_ready {
-                    if self.files.show(ui, &self.hub) {
+                    if self.files.show(ui, &self.hub, self.firmware.profile.board) {
                         self.active_tool = None;
                     }
                     return;
                 }
-                for row in tools(self.p67).chunks(2) {
+                for row in tools(self.firmware.support()).chunks(2) {
                     ui.horizontal(|ui| {
                         let gap = ui.spacing().item_spacing.x;
                         let width = (ui.available_width() + gap) / row.len() as f32 - gap;
@@ -695,7 +705,7 @@ impl SimulatorApp {
         match tool {
             Tool::Files => {
                 ui.strong("手环文件");
-                ui.weak("仅支持 N67CN 3.1.175 原版固件，请等待启动完成。");
+                ui.weak("请等待手环启动完成。");
             }
             Tool::Install => {
                 let ready = self.hub.frame.lock().unwrap().install_ready;
@@ -712,13 +722,14 @@ impl SimulatorApp {
                     });
                     ui.weak("关机后窗口会保留，按 F7 可再次开机。");
                 });
-                if !self.p67 {
-                    let old_battery = self.device.battery_setting();
-                    self.device.show_battery(ui);
-                    let battery = self.device.battery_setting();
-                    if battery != old_battery {
-                        let _ = self.hub.events.send(GuiEvent::Battery(battery));
-                    }
+                if let Some((percent, charging)) = self.hub.battery_state() {
+                    self.device.sync_battery(percent, charging);
+                }
+                let old_battery = self.device.battery_setting();
+                self.device.show_battery(ui);
+                let battery = self.device.battery_setting();
+                if battery != old_battery {
+                    let _ = self.hub.events.send(GuiEvent::Battery(battery));
                 }
             }
             Tool::Time => self.device.show_time(ui),
@@ -738,7 +749,7 @@ impl SimulatorApp {
         };
         let before = self.companion.state();
         if tool == Tool::Connection {
-            self.companion.show_connection(ui, pending);
+            self.companion.show_connection(ui, self.firmware.profile.name, pending);
         } else if before.0 == CompanionLink::Unpaired {
             section(ui, "手环尚未配对", |ui| {
                 ui.label("配对后可以模拟行走、调整步数目标并同步数据。");
@@ -797,7 +808,7 @@ impl SimulatorApp {
                         if self.last_touch != Some(point) && drag {
                             self.send_move(point);
                         }
-                        if self.send_touch(point, EV_UP) && !self.p67 && !drag {
+                        if self.send_touch(point, EV_UP) && self.firmware.profile.board == Board::N67 && !drag {
                             self.last_tap = Some(Instant::now());
                         }
                     }
@@ -829,7 +840,7 @@ impl App for SimulatorApp {
     ) {
         if (self.picker.is_some() && !self.in_session) || self.closing { return; }
         let screen_rect = self.current_screen_rect;
-        if !self.p67 && self.power == PowerState::Running && !raw_input.dropped_files.is_empty() {
+        if self.firmware.full_support() && self.power == PowerState::Running && !raw_input.dropped_files.is_empty() {
             if self.active_tool == Some(Tool::Files) {
                 self.files.drop_files(&raw_input.dropped_files);
             } else {
@@ -846,7 +857,7 @@ impl App for SimulatorApp {
                     } else if self.power == PowerState::Running {
                         if key == Key::Escape {
                             self.active_tool = None;
-                        } else if let Some(&(tool, _, _)) = tools(self.p67).iter().find(|t| t.2 == key) {
+                        } else if let Some(&(tool, _, _)) = tools(self.firmware.support()).iter().find(|t| t.2 == key) {
                             self.toggle_tool(tool);
                         }
                     }
@@ -856,7 +867,7 @@ impl App for SimulatorApp {
                     if self.power == PowerState::Running
                         && (self.active_tool != Some(Tool::Files) || screen_rect.contains(pos)) =>
                 {
-                    self.toggle_tool(tools(self.p67)[0].0);
+                    self.toggle_tool(tools(self.firmware.support())[0].0);
                 }
                 Event::PointerMoved(pos) => {
                     self.handle_pointer(PointerAction::Move, pos, screen_rect);
@@ -902,6 +913,9 @@ impl App for SimulatorApp {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let changed = self.last_rendered_seq != Some(frame.seq) && frame.seq != frame.cleared_at;
             let defer = changed && defer_blank(self.last_tap, frame.blank_since, Instant::now());
+            if defer {
+                ctx.request_repaint_after(REPAINT_AFTER);
+            }
             let newest = if changed && !defer {
                 frame.shared.clone().map(|pixels| (frame.seq, pixels))
             } else { None };
@@ -918,11 +932,18 @@ impl App for SimulatorApp {
 
         // The install gate opens on the first UI beyond the centred boot logo.
         // Do not consume a hidden sequence: a static face may have no successor.
-        if self.waiting_for_ui.is_some_and(|start| ui_ready || start.elapsed() >= RESUME_TIMEOUT) {
-            self.waiting_for_ui = None;
+        if let Some(start) = self.waiting_for_ui {
+            let remaining = RESUME_TIMEOUT.saturating_sub(start.elapsed());
+            if ui_ready || remaining.is_zero() {
+                self.waiting_for_ui = None;
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
         }
-        if let Some((seq, pixels)) = newest.filter(|_| self.waiting_for_ui.is_none()) {
-            let bgr = pixels.as_ref().clone();
+        if let Some((seq, bgr)) = newest.filter(|_| self.waiting_for_ui.is_none()) {
+            // A fade renders intermediate pixels and a scroll uses a taller
+            // texture. Neither is a valid base for a partial screen upload.
+            let plain = self.boot_fade.is_none() && self.scroll.is_none();
             if let Some(fade) = &mut self.boot_fade {
                 if !fade.retarget(&bgr) {
                     if self.trace {
@@ -948,15 +969,17 @@ impl App for SimulatorApp {
             } else {
                 None
             };
-            self.previous = bgr;
             self.last_rendered_seq = Some(seq);
             if self.boot_fade.is_none() {
-                let pixels = self
-                    .scroll
-                    .as_ref()
-                    .map_or(self.previous.as_slice(), |s| &s.strip);
-                set_image(&ctx, &mut self.texture, pixels);
+                let pixels = self.scroll.as_ref().map_or(bgr.as_slice(), |s| &s.strip);
+                let can_patch = plain && self.scroll.is_none() && self.previous.len() == FRAME_BYTES;
+                if let (true, Some(tex)) = (can_patch, &mut self.texture) {
+                    update_rows(tex, &self.previous, pixels);
+                } else {
+                    set_image(&ctx, &mut self.texture, pixels);
+                }
             }
+            self.previous = bgr;
         }
         if let Some(fade) = &mut self.boot_fade {
             if fade.running {
@@ -1007,15 +1030,28 @@ impl App for SimulatorApp {
             ui.painter()
                 .image(texture.id(), self.current_screen_rect, uv, Color32::WHITE);
         }
-
-        ctx.request_repaint_after(REPAINT_AFTER);
     }
 }
 
 const ROW: usize = SCREEN_W * 3;
 
+fn update_rows(texture: &mut TextureHandle, old: &[u8], new: &[u8]) {
+    let mut rows = old.as_chunks::<ROW>().0.iter().zip(new.as_chunks::<ROW>().0).enumerate()
+        .filter_map(|(y, (a, b))| (a != b).then_some(y));
+    let Some(first) = rows.next() else { return };
+    let last = rows.next_back().unwrap_or(first);
+    // A large in-place upload can stall behind the previous draw. Keep the
+    // full replacement path for transitions and other broad changes.
+    if last - first + 1 > SCREEN_H / 2 {
+        texture.set(bgr_image(new), TextureOptions::NEAREST);
+        return;
+    }
+    let changed = &new[first * ROW..(last + 1) * ROW];
+    texture.set_partial([0, first], bgr_image(changed), TextureOptions::NEAREST);
+}
+
 fn set_image(ctx: &Context, texture: &mut Option<TextureHandle>, pixels: &[u8]) {
-    let image = ColorImage::from_rgb([SCREEN_W, pixels.len() / ROW], &bgr_to_rgb(pixels));
+    let image = bgr_image(pixels);
     if let Some(tex) = texture {
         tex.set(image, TextureOptions::NEAREST);
     } else {
@@ -1274,15 +1310,13 @@ impl Scroll {
     }
 }
 
-fn bgr_to_rgb(bgr: &[u8]) -> Vec<u8> {
+fn bgr_image(bgr: &[u8]) -> ColorImage {
     debug_assert_eq!(bgr.len() % ROW, 0);
-    let mut rgb = vec![0; bgr.len()];
-    for (src, dst) in bgr.chunks_exact(3).zip(rgb.chunks_exact_mut(3)) {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-    }
-    rgb
+    let pixels = bgr
+        .chunks_exact(3)
+        .map(|p| Color32::from_rgb(p[2], p[1], p[0]))
+        .collect();
+    ColorImage::new([SCREEN_W, bgr.len() / ROW], pixels)
 }
 
 fn display_rect(available: Rect) -> Rect {
@@ -1384,7 +1418,9 @@ mod tests {
             let scroll = Scroll::between(from, to).unwrap();
             assert_eq!(scroll.shift, dy);
             assert_eq!(scroll.strip, pixels);
-            assert_eq!(bgr_to_rgb(&scroll.strip).len(), pixels.len());
+            let image = bgr_image(&scroll.strip);
+            assert_eq!(image.resolution(), [SCREEN_W, SCREEN_H + 90]);
+            assert_eq!(image.pixels()[257 * SCREEN_W], Color32::from_rgb(0, 1, 1));
         }
         assert!(Scroll::between(a, a).is_none());
         assert!(Scroll::between(a, &vec![0; FRAME_BYTES]).is_none());
@@ -1394,13 +1430,70 @@ mod tests {
         Rect::from_min_size(Pos2::ZERO, Vec2::new(DEFAULT_WINDOW_W, DEFAULT_WINDOW_H))
     }
 
+    fn test_firmware(p67: bool) -> Firmware {
+        use n67_core::firmware::{N67, P67};
+        if p67 { P67.reference() } else { N67.reference() }
+    }
+
+    #[test]
+    fn compatible_images_hide_original_only_tools() {
+        let items = tools(Support::Compatible);
+        assert!(items.iter().any(|t| t.0 == Tool::Connection));
+        assert!(!items.iter().any(|t| matches!(t.0, Tool::Install | Tool::Files)));
+    }
+
     fn test_app() -> (SimulatorApp, std::sync::mpsc::Receiver<GuiEvent>) {
         let (hub, events) = GuiHub::new();
-        (SimulatorApp::new(hub, false), events)
+        (SimulatorApp::new(hub, test_firmware(false)), events)
     }
 
     fn draw_device(ctx: &Context, app: &mut SimulatorApp) {
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()));
+    }
+
+    #[test]
+    fn screen_upload_patches_small_changes_and_replaces_large_frames() {
+        let ctx = Context::default();
+        let mut previous = vec![0; FRAME_BYTES];
+        let mut texture = ctx.load_texture("test", bgr_image(&previous), TextureOptions::NEAREST);
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        for (first, last) in [(0, 0), (11, 19), (SCREEN_H - 1, SCREEN_H - 1), (0, SCREEN_H - 1)] {
+            let mut next = previous.clone();
+            next[first * ROW] ^= 1;
+            next[(last + 1) * ROW - 1] ^= 1;
+            let out = ctx.run_ui(egui::RawInput::default(), |_| update_rows(&mut texture, &previous, &next));
+            let patches = &out.textures_delta.set[&texture.id()];
+            assert_eq!(patches.len(), 1);
+            let patch = &patches[0];
+            assert_eq!(patch.pos, (last - first + 1 <= SCREEN_H / 2).then_some([0, first]));
+            assert_eq!(patch.image.resolution(), [SCREEN_W, last - first + 1]);
+            previous = next;
+        }
+        let out = ctx.run_ui(egui::RawInput::default(), |_| update_rows(&mut texture, &previous, &previous));
+        assert!(!out.textures_delta.set.contains_key(&texture.id()));
+    }
+
+    #[test]
+    fn static_display_sleeps_until_a_changed_frame_arrives() {
+        let (mut app, _events) = test_app();
+        let ctx = Context::default();
+        app.hub.set_repaint_ctx(ctx.clone());
+        app.in_session = true;
+        app.boot_fade = None;
+        let pixels = Arc::new(vec![18; FRAME_BYTES]);
+        app.hub.offer_frame(pixels.clone(), true);
+        for _ in 0..4 {
+            draw_device(&ctx, &mut app);
+        }
+        assert!(Arc::ptr_eq(&app.previous, &pixels));
+        assert!(!ctx.has_requested_repaint());
+        app.hub.offer_frame(pixels, true);
+        app.hub.offer_frame(Arc::new(vec![18; FRAME_BYTES]), true);
+        assert!(!ctx.has_requested_repaint());
+        app.hub.offer_frame(Arc::new(vec![19; FRAME_BYTES]), true);
+        assert!(ctx.has_requested_repaint());
+        draw_device(&ctx, &mut app);
+        assert_eq!(app.previous[0], 19);
     }
 
     #[test]
@@ -1485,7 +1578,7 @@ mod tests {
             (false, CompanionLink::Connected, false),
         ] {
             let (mut app, _events) = test_app();
-            app.p67 = p67;
+            app.firmware = test_firmware(p67);
             app.skip_boot = skip;
             app.start_session(crate::saves::Started {
                 name: Some("测试".into()), device: DeviceState { link, ..Default::default() },
@@ -1502,7 +1595,7 @@ mod tests {
         use egui::{Event, RawInput};
         use n67_core::engine::{snapshot::DeviceState, CompanionLink};
         let (mut app, events) = test_app();
-        let (picker, requests) = crate::saves::Picker::new(std::path::Path::new("."), "N67CN", (0, 0));
+        let (picker, requests) = crate::saves::Picker::new(std::path::Path::new("."), &test_firmware(false));
         app.picker = Some(picker);
         let ctx = Context::default();
         let render = |app: &mut SimulatorApp| {
@@ -1546,8 +1639,8 @@ mod tests {
         let ctx = Context::default();
         for p67 in [false, true] {
             let (hub, events) = GuiHub::new();
-            let mut app = SimulatorApp::new(hub, p67);
-            let default = if p67 { Tool::Power } else { Tool::Connection };
+            let mut app = SimulatorApp::new(hub, test_firmware(p67));
+            let default = Tool::Connection;
             assert_eq!(app.active_tool, Some(default));
             for (key, tool) in [(Key::F8, Tool::Activity), (Key::F9, Tool::Time),
                 (Key::F6, Tool::Connection), (Key::F7, Tool::Power), (Key::F10, Tool::Install),
@@ -1559,7 +1652,7 @@ mod tests {
                     });
                 }
                 app.raw_input_hook(&ctx, &mut raw);
-                assert_eq!(app.active_tool, (!p67 || tool == Tool::Power).then_some(tool));
+                assert_eq!(app.active_tool, Some(tool));
             }
             let mut raw = RawInput::default();
             raw.events.push(Event::PointerButton {
@@ -1594,7 +1687,7 @@ mod tests {
     }
 
     #[test]
-    fn file_drops_only_open_the_n67_preview_and_never_submit() {
+    fn file_drops_open_preview_on_both_boards_and_never_submit() {
         #[derive(Debug)]
         struct LocalFile;
         impl egui::DroppedFile for LocalFile {
@@ -1604,19 +1697,14 @@ mod tests {
         let ctx = Context::default();
         for p67 in [false, true] {
             let (hub, events) = GuiHub::new();
-            let mut app = SimulatorApp::new(hub, p67);
+            let mut app = SimulatorApp::new(hub, test_firmware(p67));
             let mut raw = egui::RawInput {
                 dropped_files: vec![Arc::new(LocalFile) as egui::DroppedFileHandle; 2],
                 ..Default::default()
             };
             app.raw_input_hook(&ctx, &mut raw);
-            if p67 {
-                assert_eq!(app.active_tool, Some(Tool::Power));
-                assert_eq!(app.hub.install_status(), InstallStatus::Idle);
-            } else {
-                assert_eq!(app.active_tool, Some(Tool::Install));
-                assert!(matches!(app.hub.install_status(), InstallStatus::Failed(_)));
-            }
+            assert_eq!(app.active_tool, Some(Tool::Install));
+            assert!(matches!(app.hub.install_status(), InstallStatus::Failed(_)));
             assert!(events.try_recv().is_err());
         }
     }
@@ -1645,7 +1733,7 @@ mod tests {
                 }
                 _ => None,
             }).collect();
-            for &(_, label, _) in tools(false) {
+            for &(_, label, _) in tools(Support::Full) {
                 assert!(labels.contains(&label), "{label}");
             }
             for (panel, label) in panels {
@@ -1656,17 +1744,17 @@ mod tests {
     }
 
     #[test]
-    fn battery_controls_only_appear_in_n67_power_panel_while_running() {
+    fn battery_controls_appear_for_full_support_boards_in_running_power_panel() {
         let ctx = Context::default();
         crate::companion::install_test_font(&ctx);
         for (p67, tool, power, battery) in [
             (false, Tool::Power, PowerState::Running, true),
             (false, Tool::Time, PowerState::Running, false),
             (false, Tool::Power, PowerState::Off, false),
-            (true, Tool::Power, PowerState::Running, false),
+            (true, Tool::Power, PowerState::Running, true),
         ] {
             let (hub, events) = GuiHub::new();
-            let mut app = SimulatorApp::new(hub, p67);
+            let mut app = SimulatorApp::new(hub, test_firmware(p67));
             app.active_tool = Some(tool);
             app.power = power;
             let raw = egui::RawInput {
@@ -1711,7 +1799,7 @@ mod tests {
         let ctx = Context::default();
         let _ = ctx.run_ui(RawInput::default(), |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()));
         assert!(app.previous.is_empty() && app.texture.is_none());
-        assert!(app.hub.frame.lock().unwrap().bgr.iter().all(|&x| x == 0));
+        assert!(app.hub.frame.lock().unwrap().shared.is_none());
         app.handle_pointer(PointerAction::Press, default_rect().center(), default_rect());
         let mut raw = RawInput::default();
         raw.events.push(Event::Key {

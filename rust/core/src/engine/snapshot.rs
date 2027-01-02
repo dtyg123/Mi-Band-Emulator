@@ -2,14 +2,15 @@
 //! executable mappings nor any live CPU, RAM or peripheral state belong here.
 //! V1 is little-endian: header, sorted NAND records, CRC32 of all preceding
 //! bytes, then EOF. CRC detects corruption; it does not authenticate a file.
-use super::{companion::Bridge, p67, CompanionLink, Engine, PAGE};
+use crate::firmware::Profile;
+use super::{companion::Bridge, CompanionLink, Engine, NandPage, Pages, DATA, PAGE};
 use crc32fast::Hasher;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-type Pages = HashMap<u64, Vec<u8>>;
 type FirmwareId = (u64, u32);
 const MAGIC: &[u8; 8] = b"N67SNAP\0";
 const VERSION: u16 = 1;
@@ -22,17 +23,18 @@ pub struct DeviceState {
     pub steps: Option<u32>,
     pub goal: Option<u16>,
     pub battery: Option<u8>,
+    pub charging: bool,
     /// Current custom Unix seconds, or None when following the host.
     pub time: Option<i64>,
 }
 
 impl DeviceState {
-    fn validate(&self, is_p67: bool) -> Result<(), String> {
-        if (is_p67 && self.link != CompanionLink::Unpaired)
-            || (self.link == CompanionLink::Unpaired
+    fn validate(&self) -> Result<(), String> {
+        if (self.link == CompanionLink::Unpaired
                 && (self.steps.is_some() || self.goal.is_some()))
             || self.goal.is_some_and(|v| !(1000..=20000).contains(&v))
             || self.battery.is_some_and(|v| v > 100)
+            || (self.charging && self.battery.is_none_or(|v| v >= 100))
         {
             return Err("invalid snapshot device settings".into());
         }
@@ -48,12 +50,8 @@ fn wall_seconds() -> Result<u64, String> {
 }
 
 // Same block limits as modify_page_hook, converted to absolute page numbers.
-fn writable(is_p67: bool) -> Range<u64> {
-    if is_p67 {
-        1600 * 64..4096 * 64
-    } else {
-        900 * 64..2048 * 64
-    }
+fn writable(profile: &Profile) -> Range<u64> {
+    profile.blocks.start * 64..profile.blocks.end * 64
 }
 
 impl Engine {
@@ -63,7 +61,10 @@ impl Engine {
             link: s.companion.link,
             steps: s.companion.steps,
             goal: s.companion.goal,
-            battery: s.battery_custom_percent,
+            battery: s.battery_custom_percent.map(|_| s.projected_battery_percent()),
+            charging: s.battery_custom_percent.is_some_and(|_| {
+                s.battery_charging && s.projected_battery_percent() < 100
+            }),
             time: s
                 .custom_time
                 .map(|(t, anchor)| t.saturating_add(anchor.elapsed().as_secs() as i64)),
@@ -79,8 +80,8 @@ impl Engine {
         }
         encode(
             out,
-            s.firmware_id,
-            s.base == p67::BASE,
+            s.firmware.id,
+            s.firmware.profile,
             &self.device_state(),
             wall_seconds()?,
             &s.data_pages,
@@ -95,8 +96,8 @@ impl Engine {
         }
         let device = restore_pages(
             input,
-            s.firmware_id,
-            s.base == p67::BASE,
+            s.firmware.id,
+            s.firmware.profile,
             &mut s.data_pages,
             wall_seconds,
         )?;
@@ -104,7 +105,7 @@ impl Engine {
         // replays pairing only when the guest actually opens the wizard.
         s.setup_request = None;
         s.companion = Bridge::restored(device.link, device.steps, device.goal);
-        self.set_battery_bridge(device.battery);
+        self.set_battery(device.battery, device.charging);
         self.set_time_bridge(device.time);
         Ok(device)
     }
@@ -113,13 +114,13 @@ impl Engine {
 fn restore_pages(
     input: &mut impl Read,
     id: FirmwareId,
-    is_p67: bool,
+    profile: &Profile,
     target: &mut Pages,
     clock: impl FnOnce() -> Result<u64, String>,
 ) -> Result<DeviceState, String> {
     // Replace, never merge: erased N67 seed pages must not reappear. Defer
     // publication until even EOF and elapsed-time checks have succeeded.
-    let (device, pages) = decode(input, id, is_p67, clock)?;
+    let (device, pages) = decode(input, id, profile, clock)?;
     *target = pages;
     Ok(device)
 }
@@ -131,19 +132,19 @@ fn io_error(e: io::Error) -> String {
 fn encode(
     out: &mut impl Write,
     id: FirmwareId,
-    is_p67: bool,
+    profile: &Profile,
     d: &DeviceState,
     now: u64,
     pages: &Pages,
 ) -> Result<(), String> {
-    d.validate(is_p67)?;
+    d.validate()?;
     if now > i64::MAX as u64 {
         return Err("invalid snapshot timestamp".into());
     }
-    let range = writable(is_p67);
+    let range = writable(profile);
     if pages
         .iter()
-        .any(|(n, data)| !range.contains(n) || data.len() != PAGE)
+        .any(|(n, page)| !range.contains(n) || page.data.len() != DATA)
     {
         return Err("invalid snapshot NAND page".into());
     }
@@ -162,8 +163,10 @@ fn encode(
         CompanionLink::Connected => 1,
         CompanionLink::Offline => 2,
     };
-    let flags = u8::from(d.steps.is_some()) | (u8::from(d.time.is_some()) << 1);
-    put(&[u8::from(is_p67), link, flags, d.battery.unwrap_or(255)])?;
+    let flags = u8::from(d.steps.is_some())
+        | (u8::from(d.time.is_some()) << 1)
+        | (u8::from(d.charging) << 2);
+    put(&[profile.snapshot_tag, link, flags, d.battery.unwrap_or(255)])?;
     put(&d.steps.unwrap_or_default().to_le_bytes())?;
     put(&d.goal.unwrap_or_default().to_le_bytes())?;
     put(&d.time.unwrap_or_default().to_le_bytes())?;
@@ -178,10 +181,14 @@ fn encode(
     for key in keys {
         let mut mask = 0u32;
         let mut end = 8;
-        for (i, chunk) in pages[&key].chunks_exact(CHUNK).enumerate() {
-            if chunk != [0xff; CHUNK] {
+        pages[&key].read(0, &mut record[8..]);
+        for i in 0..PAGE / CHUNK {
+            let start = 8 + i * CHUNK;
+            if record[start..start + CHUNK] != [0xff; CHUNK] {
                 mask |= 1 << i;
-                record[end..end + CHUNK].copy_from_slice(chunk);
+                if start != end {
+                    record.copy_within(start..start + CHUNK, end);
+                }
                 end += CHUNK;
             }
         }
@@ -211,7 +218,7 @@ impl<R: Read> Reader<R> {
 fn decode(
     input: &mut impl Read,
     id: FirmwareId,
-    is_p67: bool,
+    profile: &Profile,
     now: impl FnOnce() -> Result<u64, String>,
 ) -> Result<(DeviceState, Pages), String> {
     let mut r = Reader {
@@ -223,14 +230,14 @@ fn decode(
     }
     let saved_id = (u64::from_le_bytes(r.take()?), u32::from_le_bytes(r.take()?));
     let [model, link, flags, battery] = r.take::<4>()?;
-    if saved_id != id || model != u8::from(is_p67) {
+    if saved_id != id || model != profile.snapshot_tag {
         return Err("snapshot firmware mismatch".into());
     }
     let steps = u32::from_le_bytes(r.take()?);
     let goal = u16::from_le_bytes(r.take()?);
     let time = i64::from_le_bytes(r.take()?);
     let saved_at = u64::from_le_bytes(r.take()?);
-    if flags & !3 != 0
+    if flags & !7 != 0
         || (flags & 1 == 0 && steps != 0)
         || (flags & 2 == 0 && time != 0)
         || saved_at > i64::MAX as u64
@@ -247,15 +254,19 @@ fn decode(
         steps: (flags & 1 != 0).then_some(steps),
         goal: (goal != 0).then_some(goal),
         battery: (battery != 255).then_some(battery),
+        charging: flags & 4 != 0,
         time: (flags & 2 != 0).then_some(time),
     };
-    device.validate(is_p67)?;
+    device.validate()?;
     let count = u32::from_le_bytes(r.take()?);
-    let range = writable(is_p67);
+    let range = writable(profile);
     if u64::from(count) > range.end - range.start {
         return Err("too many snapshot NAND pages".into());
     }
     let mut pages = Pages::new();
+    // Keep this lookup local to loading. Erases and replacements must free
+    // unreferenced data immediately, without maintaining a second live index.
+    let mut payloads = HashSet::<Arc<Vec<u8>>>::new();
     let mut next = range.start;
     for remaining in (0..u64::from(count)).rev() {
         let key = u64::from(u32::from_le_bytes(r.take()?));
@@ -283,6 +294,13 @@ fn decode(
                 }
             }
         }
+        let mut page = NandPage::from(page);
+        if let Some(data) = payloads.get(&page.data) {
+            page.data = Arc::clone(data);
+        } else {
+            payloads.try_reserve(1).map_err(|_| "snapshot payload index allocation failed")?;
+            payloads.insert(Arc::clone(&page.data));
+        }
         pages.insert(key, page);
     }
     let mut checksum = [0; 4];
@@ -305,12 +323,39 @@ fn decode(
 mod tests {
     use super::*;
 
-    const ID: FirmwareId = (7_774_696, 0x32f59155);
+    use crate::firmware::{N67, P67};
+    const ID: FirmwareId = N67.id;
 
-    fn save(p67: bool, state: &DeviceState, pages: &Pages) -> Vec<u8> {
+    fn save(profile: &Profile, state: &DeviceState, pages: &Pages) -> Vec<u8> {
         let mut bytes = Vec::new();
-        encode(&mut bytes, ID, p67, state, 100, pages).unwrap();
+        encode(&mut bytes, ID, profile, state, 100, pages).unwrap();
         bytes
+    }
+
+    #[test]
+    fn identical_payloads_share_storage_but_keep_independent_spare_bytes() {
+        let mut a = vec![0xff; PAGE];
+        a[0] = 3;
+        a[DATA - 1] = 4;
+        a[DATA] = 5;
+        let mut b = a.clone();
+        b[DATA] = 6;
+        b[PAGE - 1] = 7;
+        let pages = Pages::from([(57600, a.into()), (57601, b.into())]);
+        let bytes = save(&N67, &DeviceState::default(), &pages);
+        let (state, mut loaded) = decode(&mut &bytes[..], ID, &N67, || Ok(100)).unwrap();
+        assert_eq!(save(&N67, &state, &loaded), bytes);
+        assert!(Arc::ptr_eq(&loaded[&57600].data, &loaded[&57601].data));
+        assert_eq!(Arc::strong_count(&loaded[&57600].data), 2);
+        let mut buf = [0; 2];
+        loaded[&57600].read(DATA - 1, &mut buf);
+        assert_eq!(buf, [4, 5]);
+        loaded.insert(57600, vec![0; PAGE].into());
+        loaded[&57601].read(DATA - 1, &mut buf);
+        assert_eq!(buf, [4, 6]);
+        loaded[&57601].read(PAGE - 2, &mut buf);
+        assert_eq!(buf, [0xff, 7]);
+        assert_eq!(Arc::strong_count(&loaded[&57601].data), 1);
     }
 
     #[test]
@@ -320,88 +365,103 @@ mod tests {
             steps: Some(0),
             goal: Some(20000),
             battery: Some(0),
+            charging: false,
             time: Some(-10),
         };
         let mut pages = Pages::new();
         let mut data = vec![0xff; PAGE];
         data[0] = 1;
         data[PAGE - 1] = 2;
-        pages.insert(900 * 64 + 1, data);
-        pages.insert(2048 * 64 - 1, vec![0xff; PAGE]);
-        let bytes = save(false, &state, &pages);
+        pages.insert(900 * 64 + 1, data.into());
+        pages.insert(2048 * 64 - 1, vec![0xff; PAGE].into());
+        let bytes = save(&N67, &state, &pages);
         assert!(bytes.len() < 256);
-        let (restored, loaded) = decode(&mut &bytes[..], ID, false, || Ok(125)).unwrap();
+        let (restored, loaded) = decode(&mut &bytes[..], ID, &N67, || Ok(125)).unwrap();
         state.time = Some(15);
         assert_eq!(restored, state);
         assert_eq!(loaded, pages);
         assert!(!loaded.contains_key(&(900 * 64)));
         assert_eq!(
-            decode(&mut &bytes[..], ID, false, || Ok(80)).unwrap().0.time,
+            decode(&mut &bytes[..], ID, &N67, || Ok(80)).unwrap().0.time,
             Some(-10)
         );
     }
 
     #[test]
+    fn simulated_charging_round_trips_in_snapshot_flags() {
+        let state = DeviceState {
+            battery: Some(42),
+            charging: true,
+            ..DeviceState::default()
+        };
+        let bytes = save(&N67, &state, &Pages::new());
+        let (restored, _) = decode(&mut &bytes[..], ID, &N67, || Ok(100)).unwrap();
+        assert_eq!(restored, state);
+    }
+
+    #[test]
     fn both_models_enforce_page_limits_and_preserve_system_defaults() {
         let d = DeviceState::default();
-        for (p67, first, end) in [(false, 900 * 64, 2048 * 64), (true, 1600 * 64, 4096 * 64)] {
-            let pages = Pages::from([(first, vec![0; PAGE]), (end - 1, vec![42; PAGE])]);
-            let bytes = save(p67, &d, &pages);
+        for (profile, other, first, end) in [(&N67, &P67, 900 * 64, 2048 * 64), (&P67, &N67, 1600 * 64, 4096 * 64)] {
+            let pages = Pages::from([(first, vec![0; PAGE].into()), (end - 1, vec![42; PAGE].into())]);
+            let bytes = save(profile, &d, &pages);
             assert_eq!(
-                decode(&mut &bytes[..], ID, p67, || Ok(500)).unwrap(),
+                decode(&mut &bytes[..], ID, profile, || Ok(500)).unwrap(),
                 (d.clone(), pages)
             );
-            assert!(decode(&mut &bytes[..], ID, !p67, || Ok(500)).is_err());
+            assert!(decode(&mut &bytes[..], ID, other, || Ok(500)).is_err());
             for (key, len) in [(first - 1, PAGE), (end, PAGE), (first, PAGE - 1)] {
-                let invalid = Pages::from([(key, vec![0; len])]);
-                assert!(encode(&mut Vec::new(), ID, p67, &d, 100, &invalid).is_err());
+                let mut page = NandPage::from(vec![0; PAGE]);
+                Arc::make_mut(&mut page.data).truncate(len - (PAGE - DATA));
+                let invalid = Pages::from([(key, page)]);
+                assert!(encode(&mut Vec::new(), ID, profile, &d, 100, &invalid).is_err());
             }
         }
     }
 
     #[test]
     fn erased_blocks_replace_seed_pages_and_keep_explicit_ff_pages() {
-        for (p67, block) in [(false, 900), (true, 1600)] {
+        for (profile, block) in [(&N67, 900), (&P67, 1600)] {
             let first = block * 64;
-            let mut target = Pages::from([(first, vec![0x42; PAGE])]);
+            let mut target = Pages::from([(first, vec![0x42; PAGE].into())]);
             let mut saved = target.clone();
             super::super::erase_nand_overlays(&mut saved, block);
-            saved.insert(first + 64, vec![0xff; PAGE]);
-            let bytes = save(p67, &DeviceState::default(), &saved);
-            restore_pages(&mut &bytes[..], ID, p67, &mut target, || unreachable!()).unwrap();
+            saved.insert(first + 64, vec![0xff; PAGE].into());
+            let bytes = save(profile, &DeviceState::default(), &saved);
+            restore_pages(&mut &bytes[..], ID, profile, &mut target, || unreachable!()).unwrap();
             assert_eq!(target, saved);
             assert!(!target.contains_key(&first));
 
-            let empty = save(p67, &DeviceState::default(), &Pages::new());
-            restore_pages(&mut &empty[..], ID, p67, &mut target, || unreachable!()).unwrap();
+            let empty = save(profile, &DeviceState::default(), &Pages::new());
+            restore_pages(&mut &empty[..], ID, profile, &mut target, || unreachable!()).unwrap();
             assert!(target.is_empty());
         }
     }
 
     #[test]
     fn late_errors_preserve_previous_pages_and_allow_retry() {
-        let original = Pages::from([(57600, vec![7; PAGE])]);
+        let original = Pages::from([(57600, vec![7; PAGE].into())]);
         let mut target = original.clone();
         let state = DeviceState {
             time: Some(i64::MAX),
             ..DeviceState::default()
         };
-        let replacement = Pages::from([(57601, vec![1; PAGE])]);
-        let bytes = save(false, &state, &replacement);
+        let replacement = Pages::from([(57601, vec![1; PAGE].into())]);
+        let bytes = save(&N67, &state, &replacement);
         let mut damaged = bytes.clone();
         damaged[60] ^= 1;
         let mut extra = bytes.clone();
         extra.push(1);
         for bad in [&damaged[..], &extra[..], &bytes[..bytes.len() - 5]] {
-            assert!(restore_pages(&mut &bad[..], ID, false, &mut target, || Ok(100)).is_err());
+            assert!(restore_pages(&mut &bad[..], ID, &N67, &mut target, || Ok(100)).is_err());
             assert_eq!(target, original);
         }
-        assert!(restore_pages(&mut &bytes[..], ID, false, &mut target, || Ok(101)).is_err());
+        assert!(restore_pages(&mut &bytes[..], ID, &N67, &mut target, || Ok(101)).is_err());
         assert_eq!(target, original);
         let clock_error = || Err("clock".into());
-        assert!(restore_pages(&mut &bytes[..], ID, false, &mut target, clock_error).is_err());
+        assert!(restore_pages(&mut &bytes[..], ID, &N67, &mut target, clock_error).is_err());
         assert_eq!(target, original);
-        let restored = restore_pages(&mut &bytes[..], ID, false, &mut target, || Ok(100)).unwrap();
+        let restored = restore_pages(&mut &bytes[..], ID, &N67, &mut target, || Ok(100)).unwrap();
         assert_eq!(restored, state);
         assert_eq!(target, replacement);
     }
@@ -421,7 +481,7 @@ mod tests {
         let result = encode(
             &mut FailedFlush,
             ID,
-            false,
+            &N67,
             &DeviceState::default(),
             100,
             &Pages::new(),
@@ -434,39 +494,39 @@ mod tests {
         let mut bytes = Vec::new();
         let pages = Pages::new();
         let d = DeviceState::default();
-        assert!(encode(&mut bytes, ID, false, &d, u64::MAX, &pages).is_err());
+        assert!(encode(&mut bytes, ID, &N67, &d, u64::MAX, &pages).is_err());
         let mut d = DeviceState { steps: Some(0), ..d };
-        assert!(encode(&mut bytes, ID, false, &d, 100, &pages).is_err());
+        assert!(encode(&mut bytes, ID, &N67, &d, 100, &pages).is_err());
         d.link = CompanionLink::Connected;
-        assert!(encode(&mut bytes, ID, true, &d, 100, &pages).is_err());
+        assert!(encode(&mut Vec::new(), ID, &P67, &d, 100, &pages).is_ok());
         for goal in [0, 999, 20001] {
             d.goal = Some(goal);
-            assert!(encode(&mut bytes, ID, false, &d, 100, &pages).is_err());
+            assert!(encode(&mut bytes, ID, &N67, &d, 100, &pages).is_err());
         }
         assert!(bytes.is_empty());
     }
 
     #[test]
     fn rejects_damage_wrong_firmware_and_trailing_bytes() {
-        let bytes = save(false, &DeviceState::default(), &Pages::new());
+        let bytes = save(&N67, &DeviceState::default(), &Pages::new());
         for len in 0..bytes.len() {
-            assert!(decode(&mut &bytes[..len], ID, false, || Ok(100)).is_err());
+            assert!(decode(&mut &bytes[..len], ID, &N67, || Ok(100)).is_err());
         }
         for id in [(ID.0 + 1, ID.1), (ID.0, ID.1 ^ 1)] {
-            assert!(decode(&mut &bytes[..], id, false, || Ok(100)).is_err());
+            assert!(decode(&mut &bytes[..], id, &N67, || Ok(100)).is_err());
         }
         let mut damaged = bytes.clone();
         damaged[40] ^= 1; // valid timestamp, wrong CRC
-        assert!(decode(&mut &damaged[..], ID, false, || Ok(100)).is_err());
+        assert!(decode(&mut &damaged[..], ID, &N67, || Ok(100)).is_err());
         let mut extra = bytes;
         extra.push(0);
-        assert!(decode(&mut &extra[..], ID, false, || Ok(100)).is_err());
+        assert!(decode(&mut &extra[..], ID, &N67, || Ok(100)).is_err());
     }
 
     #[test]
     fn valid_checksum_cannot_bypass_format_and_range_checks() {
-        let pages = Pages::from([(57600, vec![0xff; PAGE]), (57601, vec![0xff; PAGE])]);
-        let bytes = save(false, &DeviceState::default(), &pages);
+        let pages = Pages::from([(57600, vec![0xff; PAGE].into()), (57601, vec![0xff; PAGE].into())]);
+        let bytes = save(&N67, &DeviceState::default(), &pages);
         for (offset, value) in [
             (8, 2u32 | (ID.0 as u32) << 16), // version, retaining low AP length bytes
             (22, u32::from_le_bytes([0, 0, 0, 101])), // battery
@@ -482,7 +542,7 @@ mod tests {
             let n = bad.len() - 4;
             let crc = crc32fast::hash(&bad[..n]);
             bad[n..].copy_from_slice(&crc.to_le_bytes());
-            assert!(decode(&mut &bad[..], ID, false, || Ok(100)).is_err());
+            assert!(decode(&mut &bad[..], ID, &N67, || Ok(100)).is_err());
         }
     }
 }

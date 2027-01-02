@@ -1,7 +1,8 @@
+use crate::firmware::{self, Board, Firmware};
 use crate::cpu::{reg, Cpu, CpuHandle, CpuOps, Hook};
 use crate::font::{FontLine, GlyphCapture, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
 use crate::nand::{DATA, PAGE, SYSTEM_PAGES};
-use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
 use std::any::Any;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -13,12 +14,14 @@ use std::marker::PhantomPinned;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use crate::font::FRAME_BYTES as FRAME_SIZE;
 
 const NOR_SIZE: usize = 0x0200_0000;
+/// Bus page granularity (must match `cpu::bus::PAGE`).
+const BUS_PAGE: usize = 4096;
 const BT_SIZE: usize = 0x0020_0000;
 const PSRAM_SIZE: usize = 0x0200_0000;
 const RAM_SIZE: usize = 0x0020_0000;
@@ -35,6 +38,27 @@ const SLICE_BLOCKS: u32 = 16_384;
 // exposing the guest's top-to-bottom progressive paints.
 const ATOMIC_COMMIT_BYTES: u64 = 200_000;
 const ATOMIC_IDLE_SLICES: u64 = 2;
+// In-memory boot log ceiling: emit output drains its front half when full.
+const LOG_CAP: usize = 1 << 20;
+// On-disk boot log ceiling: the file restarts once it grows past this.
+const LOG_ROTATE_BYTES: u64 = 8 << 20;
+
+fn trace_cycle_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("N67_TRACE_CYCLE").is_some())
+}
+
+fn publish_interval() -> Duration {
+    static INTERVAL: OnceLock<Duration> = OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let ms = std::env::var("N67_PUBLISH_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10);
+        Duration::from_millis(ms)
+    })
+}
+
 mod p67;
 mod power;
 pub use power::{PowerAction, PowerState};
@@ -213,9 +237,41 @@ impl Drop for NandSource {
     }
 }
 
+// The same NAND payload often occurs with different page tags. Only the
+// payload is shared; programming a page always replaces the complete entry.
+#[derive(Clone, Debug, PartialEq)]
+struct NandPage {
+    data: Arc<Vec<u8>>,
+    spare: [u8; PAGE - DATA],
+}
+
+impl From<Vec<u8>> for NandPage {
+    fn from(mut bytes: Vec<u8>) -> Self {
+        let spare = bytes[DATA..].try_into().expect("full NAND page");
+        bytes.truncate(DATA);
+        Self { data: Arc::new(bytes), spare }
+    }
+}
+
+impl NandPage {
+    fn read(&self, column: usize, dest: &mut [u8]) {
+        let n = DATA.saturating_sub(column).min(dest.len());
+        if n != 0 {
+            dest[..n].copy_from_slice(&self.data[column..column + n]);
+        }
+        if n < dest.len() {
+            let start = column + n - DATA;
+            let tail = &mut dest[n..];
+            tail.copy_from_slice(&self.spare[start..start + tail.len()]);
+        }
+    }
+}
+
+type Pages = HashMap<u64, NandPage>;
+
 fn read_nand(
     source: &mut NandSource,
-    data_pages: &HashMap<u64, Vec<u8>>,
+    data_pages: &Pages,
     offset: u64,
     output: &mut [u8],
 ) -> Result<(), String> {
@@ -227,7 +283,7 @@ fn read_nand(
         let count = (PAGE - column).min(output.len() - done);
         let dest = &mut output[done..done + count];
         if let Some(data) = data_pages.get(&page) {
-            dest.copy_from_slice(&data[column..column + count]);
+            data.read(column, dest);
         } else {
             let count = source.read_at(position, dest)?;
             dest[count..].fill(0xff);
@@ -237,7 +293,7 @@ fn read_nand(
     Ok(())
 }
 
-fn erase_nand_overlays(data_pages: &mut HashMap<u64, Vec<u8>>, block: u64) {
+fn erase_nand_overlays(data_pages: &mut Pages, block: u64) {
     for page in block * 64..block * 64 + 64 {
         data_pages.remove(&page);
     }
@@ -376,6 +432,36 @@ fn skip_repair() -> bool {
     *SKIP.get_or_init(|| std::env::var("N67_SKIP_REPAIR").as_deref() == Ok("1"))
 }
 
+// MMIO invokes these callbacks with a byte offset in one 4 KiB page and
+// at most 32 data bits. Preserve distinct unaligned offsets as well.
+struct TimerRegisters(Box<[u32]>);
+
+impl TimerRegisters {
+    fn new() -> Self {
+        Self(vec![0; 4096].into_boxed_slice())
+    }
+
+    fn read(&mut self, offset: usize, step: u32) -> u32 {
+        let value = &mut self.0[offset];
+        if matches!(offset, 4 | 36) {
+            *value = value.wrapping_sub(step);
+        }
+        *value
+    }
+
+    fn write(&mut self, offset: usize, value: u32) {
+        self.0[offset] = value;
+        if matches!(offset, 0 | 32) {
+            self.0[offset + 4] = value;
+        }
+    }
+
+    fn interrupt(&mut self) {
+        self.0[52] = 1;
+        self.0[36] = 0;
+    }
+}
+
 struct TimerContext {
     state: *mut EngineState,
     index: usize,
@@ -395,14 +481,13 @@ struct EngineState {
     psram: Box<[u8]>,
     ram: Box<[u8]>,
     nand_image: NandSource,
-    data_pages: HashMap<u64, Vec<u8>>,
-    firmware_id: (u64, u32),
+    data_pages: Pages,
+    firmware: Firmware,
     storage_revision: u64,
     font_path: PathBuf,
     log_path: Option<PathBuf>,
     diagnostic_files: bool,
     emit_enabled: bool,
-    base: u64,
     pc: u64,
     booted: bool,
     stopped: bool,
@@ -413,8 +498,9 @@ struct EngineState {
     instruction_limit: usize,
     saved_log_len: usize,
     last_log_write: Instant,
+    log_dropped: usize,
 
-    clocks: [HashMap<u64, u64>; 2],
+    clocks: [TimerRegisters; 2],
     timer_step: u32,
     system_regs: [u8; 4096],
     timer_ctx: [TimerContext; 2],
@@ -449,12 +535,12 @@ struct EngineState {
     /// Continuous display sampling: publish_frame polls the live guest
     /// framebuffer at display rate instead of waiting for a flush event.
     /// Repairs run only when the guest pixels actually changed; unchanged
-    /// frames reuse cached_frame with zero pixel scanning.
+    /// frames reuse cached_frame after a checksum of the guest pixels.
     native_mode: bool,
     native_repairs: u64,
     native_flushes: u64,
     last_fb_hash: u64,
-    cached_frame: Option<Vec<u8>>,
+    cached_frame: Option<Arc<Vec<u8>>>,
     profile_copy_us: u64,
     profile_repair_us: u64,
     last_publish: Instant,
@@ -464,12 +550,11 @@ struct EngineState {
     publish_window_frames: u64,
     publish_fps: f64,
     font_fallback_active: bool,
-    cached_font: Option<FontArc>,
+    cached_font: Option<FontRef<'static>>,
     font_load_attempted: bool,
     /// Glyph lines captured from the firmware rasteriser, keyed by
     /// (LVGL draw context, layout y origin).
     font_lines: HashMap<(u64, i16), FontLine>,
-    last_glyph_frame: u64,
     last_glyph_step: u64,
     glyph_active: Option<GlyphCapture>,
     clut_palette: OnceCell<[u32; 256]>,
@@ -477,6 +562,8 @@ struct EngineState {
 
     ticks: u64,
     idle_pause: Option<Duration>,
+    last_activity: Instant,
+    paired_idle: bool,
     switches: u64,
     active: ActiveState,
     touch_seen: Option<PointerState>,
@@ -484,7 +571,6 @@ struct EngineState {
     setup_request: Option<u8>,
     companion: companion::Bridge,
     installer: install::Installer,
-    n67_31175: bool,
     #[cfg(windows)]
     resume_start: Option<Instant>,
     setup_saved: Option<[u32; 54]>,
@@ -509,17 +595,19 @@ struct EngineState {
     touch_debug: bool,
     lvgl_indev: Option<u64>,
     lvgl_target: Option<u64>,
-    force_indev_done: bool,
-    force_release_done: bool,
-    force_click_done: bool,
+    force_indev_pending: bool,
+    force_release_pending: bool,
+    force_click_pending: bool,
     custom_time: Option<(i64, Instant)>,
     qr_canvas: Option<Vec<u8>>,
     battery_custom_percent: Option<u8>,
+    battery_charging: bool,
+    battery_charge_started: Instant,
     battery_cached_percent: u8,
     battery_sampled_at: Instant,
 }
 
-/// Board emulator for the N67CN firmware.
+/// Board emulator for a recognized wearable firmware image.
 ///
 /// The CPU and its callbacks share single-threaded state. Moving the outer
 /// Engine keeps the boxed board at its original address. Reset must discard
@@ -527,6 +615,11 @@ struct EngineState {
 pub struct Engine {
     cpu: Cpu,
     state: Box<EngineState>,
+    // Append-only boot log file handle. Only newly emitted bytes hit the
+    // disk, instead of rewriting the whole log every 250 ms.
+    log_file: Option<fs::File>,
+    log_written: usize,
+    log_file_size: u64,
     _pin: PhantomPinned,
 }
 
@@ -537,21 +630,21 @@ impl Engine {
             None => fs::read(&cfg.firmware_bin)
                 .map_err(|e| format!("read firmware {}: {}", cfg.firmware_bin.display(), e))?,
         };
-        if firmware.len() < 104 {
-            return Err("firmware is shorter than the 104-byte header".into());
+        let info = firmware::identify_with_layout(&firmware, std::env::var_os("N67_SKIP_LAYOUT").is_some())?;
+        if let Some((size, _)) = info.profile.romfs {
+            if cfg.nand_image.len() != size || !cfg.nand_image.starts_with(b"-rom1fs-") {
+                return Err(format!("{} 需要匹配的 AP 和 ROMFS", info.profile.name));
+            }
         }
-        let base = u32::from_le_bytes(firmware[100..104].try_into().unwrap()).checked_sub(21).ok_or("invalid AP entry")? as u64;
-        if base == p67::BASE && (!crate::import::p67_ap(&firmware) || !cfg.nand_image.starts_with(b"-rom1fs-")) {
-            return Err("P67CN 需要匹配的 AP 和 ROMFS".into());
-        }
-        let nor = load_nor(&cfg.firmware_bin, &firmware)?;
+        let nor = load_nor(&cfg.firmware_bin, &firmware, info.profile.board)?;
+        drop(firmware);
         let bt = vec![0u8; BT_SIZE].into_boxed_slice();
         let psram = vec![0u8; PSRAM_SIZE].into_boxed_slice();
         let ram = vec![0u8; RAM_SIZE].into_boxed_slice();
 
         let cpu = Cpu::new();
         let mut data_pages = HashMap::new();
-        if let Some(seed_root) = find_seed_root(&cfg.firmware_bin).filter(|_| base != p67::BASE) {
+        if let Some(seed_root) = find_seed_root(&cfg.firmware_bin).filter(|_| info.profile.board == Board::N67) {
             if seed_root.exists() {
                 let seed_disk = build_nand(&seed_root)
                     .map_err(|e| format!("build seed NAND {}: {}", seed_root.display(), e))?;
@@ -561,7 +654,7 @@ impl Engine {
                     let end = (start + PAGE).min(seed_disk.len());
                     let mut data = vec![0xff; PAGE];
                     data[..end - start].copy_from_slice(&seed_disk[start..end]);
-                    data_pages.insert((900 * 64 + page) as u64, data);
+                    data_pages.insert(info.profile.blocks.start * 64 + page as u64, data.into());
                 }
             }
         }
@@ -572,7 +665,7 @@ impl Engine {
             .file_name()
             .map(|name| name == "vela_ap.bin")
             .unwrap_or(false);
-        let mut state = Box::new(EngineState::new(
+        let state = Box::new(EngineState::new(
             ops,
             nor,
             bt,
@@ -583,12 +676,16 @@ impl Engine {
             cfg.font_ttf,
             cfg.log_path,
             is_ap,
-            base,
-            base + 17,
+            info,
         ));
-        state.firmware_id = Self::firmware_id(&firmware);
-        state.n67_31175 = state.firmware_id == (7_774_696, 0x32f59155);
-        let mut engine = Engine { cpu, state, _pin: PhantomPinned };
+        let mut engine = Engine {
+        cpu,
+        state,
+        log_file: None,
+        log_written: 0,
+        log_file_size: 0,
+        _pin: PhantomPinned,
+    };
         engine.attach()?;
         Ok(engine)
     }
@@ -617,7 +714,11 @@ impl Engine {
     }
 
     pub fn firmware_id(ap: &[u8]) -> (u64, u32) {
-        (ap.len() as u64, crc32fast::hash(ap))
+        firmware::fingerprint(ap)
+    }
+
+    pub fn firmware(&self) -> &Firmware {
+        &self.state.firmware
     }
 
     /// Counts flash and device changes, independent of repaint and clock ticks.
@@ -628,7 +729,7 @@ impl Engine {
         s.installer.can_save() && s.error.is_none() && match s.power {
             PowerState::Off | PowerState::Restarting => true,
             PowerState::ShuttingDown => false,
-            PowerState::Running if s.n67_31175 => self.install_ready(),
+            PowerState::Running if s.firmware.full_support() => self.install_ready(),
             PowerState::Running => s.screen_frames != 0,
         }
     }
@@ -638,7 +739,6 @@ impl Engine {
     }
 
     pub fn set_companion_link(&mut self, link: CompanionLink) {
-        if self.state.base == p67::BASE { return; }
         self.state.storage_revision += 1;
         let paired = link != CompanionLink::Unpaired;
         let was_paired = self.state.companion.link != CompanionLink::Unpaired;
@@ -651,7 +751,7 @@ impl Engine {
             && self.state.touch_queue.is_empty()
             && self
                 .state
-                .read_bytes(0x200cdbb0, 1)
+                .read_bytes(self.state.wizard_address(), 1)
                 .is_some_and(|v| matches!((v[0], paired), (1, true) | (6, false)))
         {
             self.push_touch(1, 1, 0x02);
@@ -660,29 +760,24 @@ impl Engine {
     }
 
     pub fn set_companion_steps(&mut self, steps: u32) {
-        if self.state.base != p67::BASE {
-            self.state.storage_revision += 1;
-            self.state.companion.set_steps(steps);
-        }
+        self.state.storage_revision += 1;
+        self.state.companion.set_steps(steps);
     }
 
     pub fn sync_companion_goal(&mut self, goal: u16) {
-        if self.state.base != p67::BASE {
-            self.state.storage_revision += 1;
-            self.state.companion.set_goal(goal);
-        }
+        self.state.storage_revision += 1;
+        self.state.companion.set_goal(goal);
     }
 
     pub fn find_band(&mut self, active: bool) {
-        if self.state.base != p67::BASE {
-            self.state.companion.find(active);
-        }
+        self.state.companion.find(active);
     }
 
     /// Use the host wall clock when `custom_epoch_seconds` is `None`; otherwise
     /// advance continuously from the supplied Unix timestamp. The value is
     /// applied on the next firmware CLOCK_REALTIME read.
     pub fn set_time_bridge(&mut self, custom_epoch_seconds: Option<i64>) {
+        self.state.last_activity = Instant::now();
         self.state.storage_revision += 1;
         self.state.custom_time = custom_epoch_seconds.map(|seconds| (seconds, Instant::now()));
     }
@@ -690,13 +785,32 @@ impl Engine {
     /// Use the Windows host battery percentage when `custom_percent` is
     /// `None`; otherwise expose the requested percentage to the battery HAL.
     pub fn set_battery_bridge(&mut self, custom_percent: Option<u8>) {
+        self.set_battery(custom_percent, false);
+    }
+
+    /// Set the battery source and optional simulated charger. Charging is only
+    /// meaningful for a custom percentage; the host battery remains read-only.
+    pub fn set_battery(&mut self, custom_percent: Option<u8>, charging: bool) {
+        self.state.last_activity = Instant::now();
         self.state.storage_revision += 1;
-        self.state.battery_custom_percent = custom_percent.map(|percent| percent.min(100));
+        let custom_percent = custom_percent.map(|percent| percent.min(100));
+        self.state.battery_custom_percent = custom_percent;
+        self.state.battery_charging =
+            charging && custom_percent.is_some_and(|percent| percent < 100);
+        self.state.battery_charge_started = Instant::now();
+        self.state.battery_sent = None;
         self.state.battery_sampled_at = Instant::now() - Duration::from_secs(1);
+    }
+
+    pub fn battery_state(&self) -> Option<(u8, bool)> {
+        let percent = self.state.battery_custom_percent?;
+        let current = self.state.projected_battery_percent();
+        Some((current, self.state.battery_charging && current < 100 && percent < 100))
     }
     /// Queue a touch report. Events are 0x02 press, 0x04 move and 0x08 release.
     pub fn push_touch(&mut self, x: i32, y: i32, event: u8) {
         if self.state.power != PowerState::Running { return; }
+        self.state.last_activity = Instant::now();
         let report = TouchReport {
             event,
             x: x.clamp(0, FRAME_WIDTH as i32 - 1),
@@ -737,15 +851,19 @@ impl Engine {
         if let Some(start) = self.state.resume_start {
             self.resume_before_slice(start);
         }
+        // Decide once per slice, outside the IRQ callback. The callback still
+        // checks for a new display transfer or input before stopping the CPU.
+        self.state.paired_idle = self.state.companion.link != CompanionLink::Unpaired
+            && self.state.atomic_swap && self.install_ready()
+            && self.state.last_activity.elapsed() >= Duration::from_millis(180)
+            && self.state.setup_request.is_none() && self.companion_applied()
+            && !self.finding_band() && self.state.installer.can_save()
+            && !self.state.installer.files.busy();
         let pc = self.state.pc;
-        let budget = if self.state.instruction_limit == 0 {
-            SLICE_BLOCKS as usize
-        } else {
-            usize::MAX
-        };
-        let err = self
-            .cpu
-            .run_slice(pc | 1, self.state.instruction_limit, budget);
+        // An explicit instruction budget replaces the normal board time slice.
+        let limit = self.state.instruction_limit;
+        let budget = if limit == 0 { SLICE_BLOCKS as usize } else { usize::MAX };
+        let err = self.cpu.run_slice(pc | 1, limit, budget);
         self.state.steps += 1;
         if err != 0 {
             let message = format!(
@@ -817,9 +935,9 @@ impl Engine {
     /// rendering independent of the firmware screenshot routine.
     pub fn publish_frame(&mut self) -> Option<Arc<Vec<u8>>> {
         if matches!(self.state.power, PowerState::Off | PowerState::Restarting) { return None; }
-        if self.state.base == p67::BASE { return p67::publish(&mut self.state).map(Arc::new); }
+        if self.state.firmware.profile.board == Board::P67 { return p67::publish(&mut self.state).map(Arc::new); }
         self.state.publish_calls += 1;
-        if std::env::var_os("N67_TRACE_CYCLE").is_some() && self.state.sram_writes > 0 {
+        if trace_cycle_enabled() && self.state.sram_writes > 0 {
             eprintln!(
                 "[cycle] step={} writes={} min={:#x} max={:#x} last_step={} commits={}",
                 self.state.steps,
@@ -832,15 +950,7 @@ impl Engine {
         }
         let buffer_switched = self.state.frame_ready;
         self.state.frame_ready = false;
-        static PUBLISH_MS: OnceLock<u64> = OnceLock::new();
-        let publish_ms = *PUBLISH_MS.get_or_init(|| {
-            std::env::var("N67_PUBLISH_MS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(10)
-        });
-        if !buffer_switched && self.state.last_publish.elapsed() < Duration::from_millis(publish_ms)
-        {
+        if !buffer_switched && self.state.last_publish.elapsed() < publish_interval() {
             return None;
         }
 
@@ -894,40 +1004,31 @@ impl Engine {
                 base
             }
         };
-        if !framebuffer_range_valid(base) && framebuffer_psram_offset(base).is_none() {
-            return None;
-        }
-
-        // Continuous video-style sampling: read the live guest framebuffer on
-        // every display tick. No flush-event coupling, so any guest pixel
-        // change appears within one publish interval (<= 16 ms by default).
-        let copy_started = Instant::now();
-        let mut frame = if let Some(offset) = framebuffer_ram_offset(base) {
-            let end = offset.checked_add(FRAME_BYTES)?;
-            self.state.ram.get(offset..end)?.to_vec()
-        } else if let Some(offset) = framebuffer_psram_offset(base) {
-            let end = offset.checked_add(FRAME_BYTES)?;
-            self.state.psram.get(offset..end)?.to_vec()
+        // Only RAM and PSRAM can host a live display buffer. Borrow the source
+        // for the checksum and copy only when the repair pass needs new pixels.
+        let source = if let Some(offset) = framebuffer_ram_offset(base) {
+            &self.state.ram[offset..offset + FRAME_BYTES]
         } else {
-            self.state.read_bytes(base, FRAME_BYTES)?
+            let offset = framebuffer_psram_offset(base)?;
+            &self.state.psram[offset..offset + FRAME_BYTES]
         };
-        self.state.profile_copy_us += copy_started.elapsed().as_micros() as u64;
-
-        // Only repair when the guest actually produced new pixels. Static
-        // frames reuse the cached result with zero pixel scanning, so raising
-        // the display rate never multiplies rendering work.
-        let hash = crc32fast::hash(&frame) as u64;
+        let hash = crc32fast::hash(source) as u64;
         self.state.native_flushes += 1;
-        let reuse = self.state.native_mode
-            && hash == self.state.last_fb_hash
-            && self.state.cached_frame.is_some();
-        if reuse {
-            frame = self.state.cached_frame.clone().unwrap();
+        let cached = self.state.cached_frame.as_ref().filter(|_| hash == self.state.last_fb_hash);
+        let frame = if let Some(frame) = cached {
+            Arc::clone(frame)
         } else {
+            let copy_started = Instant::now();
+            let mut frame = source.to_vec();
+            self.state.profile_copy_us += copy_started.elapsed().as_micros() as u64;
             repair_frame(&mut self.state, &mut frame);
             self.state.last_fb_hash = hash;
-            self.state.cached_frame = Some(frame.clone());
-        }
+            let frame = Arc::new(frame);
+            if self.state.native_mode {
+                self.state.cached_frame = Some(Arc::clone(&frame));
+            }
+            frame
+        };
         if !self.state.atomic_swap && self.state.framebuf_base.is_some() && self.state.panel_lock {
             self.state.installer.observe_ui(&frame);
         }
@@ -989,7 +1090,7 @@ impl Engine {
             self.state.publish_window_frames = 0;
             self.state.publish_window_start = Instant::now();
         }
-        Some(Arc::new(frame))
+        Some(frame)
     }
 
     /// Compatibility wrapper for the original frame API. New callers should
@@ -1025,7 +1126,7 @@ impl Engine {
             "steps {} pc {:#x} base {:#x}",
             s.steps,
             s.ops.reg_read(reg::PC),
-            s.base
+            s.firmware.profile.base
         );
         let _ = writeln!(
             out,
@@ -1036,9 +1137,7 @@ impl Engine {
                 .collect::<Vec<_>>()
         );
         let _ = writeln!(out, "NAND page reads {}", s.page_reads);
-        if s.base != p67::BASE {
-            let _ = writeln!(out, "{}", self.companion_stats());
-        }
+        let _ = writeln!(out, "{}", self.companion_stats());
         let nsh = s
             .lines
             .iter()
@@ -1098,10 +1197,44 @@ impl Engine {
         out
     }
 
-    fn persist_log(&self) -> Result<(), String> {
-        if let Some(path) = &self.state.log_path {
-            fs::write(path, &self.state.log)
+    fn persist_log(&mut self) -> Result<(), String> {
+        let Some(path) = self.state.log_path.clone() else {
+            return Ok(());
+        };
+        if self.log_file_size >= LOG_ROTATE_BYTES {
+            // Keep only the live tail in the fresh file.
+            let mut file = fs::File::create(&path)
                 .map_err(|e| format!("write boot log {}: {}", path.display(), e))?;
+            let bytes = &self.state.log;
+            std::io::Write::write_all(&mut file, bytes)
+                .map_err(|e| format!("write boot log {}: {}", path.display(), e))?;
+            self.log_file = Some(file);
+            self.log_file_size = bytes.len() as u64;
+            self.log_written = self.state.log_dropped + bytes.len();
+            return Ok(());
+        }
+        if self.log_file.is_none() {
+            self.log_file = Some(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| format!("write boot log {}: {}", path.display(), e))?,
+            );
+            self.log_file_size = 0;
+            self.log_written = self.state.log_dropped;
+        }
+        let available = self.state.log_dropped + self.state.log.len();
+        if available > self.log_written {
+            let skip = (self.log_written - self.state.log_dropped).min(self.state.log.len());
+            let bytes = &self.state.log[skip..];
+            let file = self.log_file.as_mut().expect("log file opened above");
+            std::io::Write::write_all(file, bytes)
+                .and_then(|_| std::io::Write::flush(file))
+                .map_err(|e| format!("write boot log {}: {}", path.display(), e))?;
+            self.log_written = available;
+            self.log_file_size += bytes.len() as u64;
         }
         Ok(())
     }
@@ -1109,8 +1242,8 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Some(path) = &self.state.log_path {
-            let _ = fs::write(path, &self.state.log);
+        if self.state.log_path.is_some() {
+            let _ = self.persist_log();
         }
     }
 }
@@ -1118,25 +1251,37 @@ impl Drop for Engine {
 /// Validate the captured framebuffer base address. The framebuffer must lie
 /// inside the valid RAM range (0x20000000..0x20200000).
 fn framebuffer_range_valid(base: u64) -> bool {
-    base >= 0x20000000 && base + FRAME_BYTES as u64 <= 0x20200000
+    framebuffer_ram_offset(base).is_some()
 }
 
 /// Return the offset of `base` inside RAM, if it maps to RAM.
 fn framebuffer_ram_offset(base: u64) -> Option<usize> {
-    if base >= 0x20000000 && base + FRAME_BYTES as u64 <= 0x20200000 {
-        Some((base - 0x20000000) as usize)
-    } else {
-        None
-    }
+    let offset = base.checked_sub(0x2000_0000)?;
+    (offset <= (RAM_SIZE - FRAME_BYTES) as u64).then_some(offset as usize)
 }
 
 /// Return the offset of `base` inside PSRAM, if it maps to PSRAM.
 fn framebuffer_psram_offset(base: u64) -> Option<usize> {
-    if base >= 0x3c000000 && base + FRAME_BYTES as u64 <= 0x3c000000 + PSRAM_SIZE as u64 {
-        Some((base - 0x3c000000) as usize)
-    } else {
-        None
+    let offset = base.checked_sub(0x3c00_0000)?;
+    (offset <= (PSRAM_SIZE - FRAME_BYTES) as u64).then_some(offset as usize)
+}
+
+/// Leak each guest font file once per process and share the static bytes
+/// between the display repair (ab_glyph) and the egui text renderer, so the
+/// 7 MB TTF lives in memory exactly once regardless of engine count.
+pub fn static_font(path: &Path) -> Option<&'static [u8]> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<&'static [u8]>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(hit) = guard.get(path) {
+        return *hit;
     }
+    let leaked = fs::read(path).ok().map(|bytes| {
+        let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        leaked
+    });
+    guard.insert(path.to_path_buf(), leaked);
+    leaked
 }
 
 /// Load and parse the TTF once per process. On failure, mark the attempt as
@@ -1146,14 +1291,8 @@ fn load_cached_font(s: &mut EngineState) {
         return;
     }
     s.font_load_attempted = true;
-    match fs::read(&s.font_path) {
-        Ok(bytes) => {
-            s.cached_font = FontArc::try_from_vec(bytes).ok();
-        }
-        Err(_) => {
-            s.cached_font = None;
-        }
-    }
+    s.cached_font = static_font(&s.font_path)
+        .and_then(|bytes| FontRef::try_from_slice(bytes).ok());
 }
 
 fn pixel_rgb(frame: &[u8], x: usize, y: usize) -> [u8; 3] {
@@ -1594,12 +1733,11 @@ impl EngineState {
         psram: Box<[u8]>,
         ram: Box<[u8]>,
         nand_image: NandSource,
-        data_pages: HashMap<u64, Vec<u8>>,
+        data_pages: Pages,
         font_path: PathBuf,
         log_path: Option<PathBuf>,
         emit_enabled: bool,
-        base: u64,
-        pc: u64,
+        firmware: Firmware,
     ) -> Self {
         let mut flash = HashMap::new();
         flash.insert(12, 16 << 9);
@@ -1618,14 +1756,12 @@ impl EngineState {
             ram,
             nand_image,
             data_pages,
-            firmware_id: (0, 0),
             storage_revision: 0,
             font_path,
             log_path,
             diagnostic_files: true,
             emit_enabled,
-            base,
-            pc,
+            pc: firmware.profile.base + 17,
             booted: false,
             stopped: false,
             power: PowerState::Running,
@@ -1638,13 +1774,15 @@ impl EngineState {
                 .unwrap_or(0),
             saved_log_len: 0,
             last_log_write: Instant::now(),
-            clocks: std::array::from_fn(|_| HashMap::new()),
+            log_dropped: 0,
+            clocks: std::array::from_fn(|_| TimerRegisters::new()),
             // P67 advances to the scheduled deadline in idle(). Charging 32
             // more ticks per read made even short IRQ handlers look overdue.
             timer_step: std::env::var("N67_TIMER_STEP")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(if base == p67::BASE { 1 } else { 32 }),
+                .unwrap_or(firmware.profile.timer_step),
+            firmware,
             system_regs: [0; 4096],
             timer_ctx: [
                 TimerContext {
@@ -1699,13 +1837,14 @@ impl EngineState {
             cached_font: None,
             font_load_attempted: false,
             font_lines: HashMap::new(),
-            last_glyph_frame: 0,
             last_glyph_step: 0,
             glyph_active: None,
             clut_palette: OnceCell::new(),
             setup_icon: OnceCell::new(),
             ticks: 0,
             idle_pause: None,
+            last_activity: Instant::now(),
+            paired_idle: false,
             switches: 0,
             active: ActiveState::Idle,
             touch_seen: Some(pointer),
@@ -1717,7 +1856,6 @@ impl EngineState {
             setup_request: None,
             companion: companion::Bridge::default(),
             installer: install::Installer::default(),
-            n67_31175: false,
             #[cfg(windows)]
             resume_start: None,
             touch_work_pending: false,
@@ -1737,26 +1875,55 @@ impl EngineState {
             touch_debug: env_enabled("N67_TOUCH_DEBUG"),
             lvgl_indev: None,
             lvgl_target: None,
-            force_indev_done: false,
-            force_release_done: false,
-            force_click_done: false,
+            force_indev_pending: std::env::var_os("N67_TEST_FORCE_INDEV").is_some(),
+            force_release_pending: std::env::var_os("N67_TEST_FORCE_RELEASE").is_some(),
+            force_click_pending: std::env::var_os("N67_TEST_FORCE_CLICK").is_some(),
             custom_time: None,
             qr_canvas: None,
             battery_custom_percent: None,
+            battery_charging: false,
+            battery_charge_started: Instant::now(),
             battery_cached_percent: 100,
             battery_sampled_at: Instant::now() - Duration::from_secs(1),
         }
     }
 
+    fn projected_battery_percent(&self) -> u8 {
+        let Some(percent) = self.battery_custom_percent else {
+            return self.battery_cached_percent;
+        };
+        if !self.battery_charging {
+            return percent;
+        }
+        simulated_charge_percent(percent, self.battery_charge_started.elapsed())
+    }
+
     fn battery_percent(&mut self) -> u8 {
         if let Some(percent) = self.battery_custom_percent {
-            return percent;
+            let current = if self.battery_charging {
+                simulated_charge_percent(percent, self.battery_charge_started.elapsed())
+            } else {
+                percent
+            };
+            if current != percent {
+                self.battery_custom_percent = Some(current);
+                self.battery_charge_started = Instant::now();
+                if current >= 100 {
+                    self.battery_charging = false;
+                }
+                self.state_revision();
+            }
+            return current;
         }
         if self.battery_sampled_at.elapsed() >= Duration::from_millis(500) {
             self.battery_cached_percent = host_battery_percent();
             self.battery_sampled_at = Instant::now();
         }
         self.battery_cached_percent
+    }
+
+    fn state_revision(&mut self) {
+        self.storage_revision = self.storage_revision.wrapping_add(1);
     }
 
     fn read_bytes(&self, address: u64, size: usize) -> Option<Vec<u8>> {
@@ -1796,18 +1963,19 @@ impl EngineState {
     }
 
     fn write_reg_frame(&self, address: u64, frame: &[u32; 54]) -> bool {
-        let mut bytes = Vec::with_capacity(54 * 4);
-        for value in frame {
-            bytes.extend_from_slice(&value.to_le_bytes());
+        let mut bytes = [0; 54 * 4];
+        for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(frame) {
+            *chunk = value.to_le_bytes();
         }
         self.write_bytes(address, &bytes)
     }
 
     fn read_reg_frame(&self, address: u64) -> Option<[u32; 54]> {
-        let bytes = self.read_bytes(address, 54 * 4)?;
+        let mut bytes = [0; 54 * 4];
+        self.ops.mem_read(address, &mut bytes).ok()?;
         let mut frame = [0u32; 54];
-        for (slot, chunk) in frame.iter_mut().zip(bytes.chunks_exact(4)) {
-            *slot = u32::from_le_bytes(chunk.try_into().unwrap());
+        for (slot, chunk) in frame.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *slot = u32::from_le_bytes(*chunk);
         }
         Some(frame)
     }
@@ -1828,16 +1996,43 @@ impl EngineState {
         // With synchronous HCI the unpaired board can otherwise sleep through
         // its entire 15/20-minute pairing window in seconds of host time.
         // Only yield at guest idle, never during input, boot or a display flush.
-        if self.companion.link != CompanionLink::Unpaired || !self.lcd.started
-            || self.frame_ready || self.pointer.pressed || !self.touch_queue.is_empty()
+        if !self.lcd.started {
+            return;
+        }
+        if self.firmware.profile.board == Board::P67 {
+            if self.frame_ready
+                || self.pointer.pressed
+                || !self.touch_queue.is_empty()
+                || self.touch_work_pending
+                || self.instruction_limit != 0
+            {
+                return;
+            }
+            self.idle_pause = Some(Duration::from_millis(8));
+            self.ops.emu_stop();
+            return;
+        }
+        // A paired watchface can poll thousands of times per second between
+        // actual redraws. Yield at the guest's own interrupt boundary only.
+        if self.companion.link != CompanionLink::Unpaired {
+            if !self.paired_idle || self.lcd.upper.is_some() || self.setup_saved.is_some()
+                || self.sram_writes >= ATOMIC_COMMIT_BYTES || self.power != PowerState::Running
+            {
+                return;
+            }
+            let remaining = publish_interval().saturating_sub(self.last_publish.elapsed());
+            self.idle_pause = Some(remaining.min(Duration::from_millis(3)));
+            self.ops.emu_stop();
+            return;
+        }
+        if self.frame_ready || self.pointer.pressed || !self.touch_queue.is_empty()
             || self.touch_work_pending || self.instruction_limit != 0
         {
             return;
         }
-        // P67 advances to the next deadline, N67 polls several times per tick.
-        let p67 = self.base == p67::BASE;
-        if p67 || self.ticks % 4 == 0 {
-            self.idle_pause = Some(Duration::from_millis(if p67 { 8 } else { 4 }));
+        // N67 polls several times per tick.
+        if self.ticks % 4 == 0 {
+            self.idle_pause = Some(Duration::from_millis(4));
         }
     }
 
@@ -1911,6 +2106,7 @@ unsafe fn configure(uc: &mut Cpu, state_ptr: *mut EngineState) {
     uc.map_flash(
         &[0x08000000, 0x0c000000, 0x28000000, 0x2c000000],
         &mut s.nor,
+        NOR_SIZE as u64,
     );
     for alias in [0xa0000000u64, 0xc0000000] {
         uc.mem_map_ptr(
@@ -2023,8 +2219,8 @@ unsafe fn configure(uc: &mut Cpu, state_ptr: *mut EngineState) {
         1,
         0,
     );
-    add_code(uc, floor_hook, ud, s.base + 0x20);
-    if s.base != p67::BASE {
+    add_code(uc, floor_hook, ud, s.firmware.profile.base + 0x20);
+    if s.firmware.profile.board == Board::N67 {
     add_code(uc, report_hook, ud, 0xc0e55d6);
     if s.emit_enabled {
         add_code(uc, emit_hook, ud, 0xc0e5afc);
@@ -2093,9 +2289,15 @@ unsafe fn configure(uc: &mut Cpu, state_ptr: *mut EngineState) {
     }
     uc.mem_map(0x30000000, 0x10000);
     must_write(uc, 0x30000000, &vec![0xff; 0x10000]);
-    power::configure(uc, ud, s.base);
-    if s.base == p67::BASE {
+    power::configure(uc, ud, s.firmware.profile.board);
+    if s.firmware.profile.board == Board::P67 {
         p67::configure(uc, ud, &mut s.tp);
+        must_write(uc, SETUP_SUCCESS_FLAG, &[1]);
+        companion::configure_p67(uc, ud);
+        install::configure(uc, ud, Board::P67);
+        if std::env::var("N67_TIME_BRIDGE").as_deref() != Ok("0") {
+            add_code(uc, rtc_hook, ud, 0xc201fe0);
+        }
         return;
     }
     add_code(uc, nsh_hook, ud, 0xc101434);
@@ -2146,7 +2348,7 @@ unsafe fn configure(uc: &mut Cpu, state_ptr: *mut EngineState) {
         // A cold boot loads the snapshot after attach. Decide whether the
         // board is paired at the first slice, before executing guest code.
         #[cfg(windows)]
-        if s.n67_31175 && !trace_cycle && std::env::var("N67_SKIP_BOOT").as_deref() != Ok("0") {
+        if s.firmware.full_support() && !trace_cycle && std::env::var("N67_SKIP_BOOT").as_deref() != Ok("0") {
             s.resume_start = Some(Instant::now());
         } else {
             track_fb_writes(uc, ud);
@@ -2162,8 +2364,8 @@ unsafe fn configure(uc: &mut Cpu, state_ptr: *mut EngineState) {
     add_code(uc, setup_page_hook, ud, 0xc25c9ec);
     add_code(uc, setup_page_hook, ud, 0xc2de9ee);
     companion::configure(uc, ud);
-    if s.n67_31175 {
-        install::configure(uc, ud);
+    if s.firmware.full_support() {
+        install::configure(uc, ud, Board::N67);
         if std::env::var("N67_FAST_DMA").as_deref() != Ok("0")
             && std::env::var("N67_FAST_ZOOM").as_deref() != Ok("0")
         {
@@ -2345,7 +2547,7 @@ unsafe extern "C" fn intr_hook(_uc: CpuHandle, number: u32, user_data: *mut c_vo
         s.set_error(format!("unhandled interrupt {number} op {op:#x} pc={pc:#x} lr={lr:#x} pc-4..pc+4={bytes:02x?}"));
         return;
     }
-    if s.base == p67::BASE {
+    if s.firmware.profile.board == Board::P67 {
         p67::switch(s, op, save, restore);
         return;
     }
@@ -2403,6 +2605,13 @@ unsafe extern "C" fn emit_hook(_uc: CpuHandle, _address: u64, _size: u32, user_d
     let pointer = s.ops.reg_read(reg::R1);
     if let Some(byte) = s.read_bytes(pointer, 1) {
         s.log.push(byte[0]);
+        if s.log.len() >= LOG_CAP {
+            // Ring behaviour: drop the oldest quarter so the newest output
+            // (the part diagnostics read) always survives.
+            let cut = LOG_CAP / 4;
+            s.log.drain(..cut);
+            s.log_dropped += cut;
+        }
     }
 }
 
@@ -2473,7 +2682,7 @@ unsafe extern "C" fn send_hook(_uc: CpuHandle, address: u64, _size: u32, user_da
             s.hci_unread.pop_front();
         }
     }
-    let p67 = s.base == p67::BASE;
+    let p67 = s.firmware.profile.board == Board::P67;
     let lr = s.ops.reg_read(reg::LR);
     // N67 hooks the BL instruction; P67 hooks the shared transmit function.
     // Keep the controller bootstrap callbacks separate from the serial port.
@@ -2579,6 +2788,13 @@ unsafe extern "C" fn voltage_hook(
 
 fn battery_voltage_uv(percent: u8) -> u64 {
     3_300_000 + u64::from(percent.min(100)) * 900_000 / 100
+}
+
+const CHARGE_STEP_SECONDS: u64 = 5;
+
+fn simulated_charge_percent(percent: u8, elapsed: Duration) -> u8 {
+    let steps = elapsed.as_secs() / CHARGE_STEP_SECONDS;
+    percent.saturating_add(steps.min(u64::from(100 - percent)) as u8)
 }
 
 // N67's board thermistors have no analog input in the emulator. Feed the two
@@ -2687,8 +2903,7 @@ unsafe extern "C" fn modify_page_hook(
     let s = &mut *(user_data as *mut EngineState);
     let block = s.ops.reg_read(reg::R1);
     let mut status = 0u64;
-    let writable = if s.base == p67::BASE { 1600..4096 } else { 900..2048 };
-    if !writable.contains(&block) {
+    if !s.firmware.profile.blocks.contains(&block) {
         status = 1;
     } else if address == 0xc51aab0 || address == p67::PROGRAM {
         let page = s.ops.reg_read(reg::R2);
@@ -2696,7 +2911,7 @@ unsafe extern "C" fn modify_page_hook(
         if page >= 64 {
             status = 1;
         } else if let Some(data) = s.read_bytes(pointer, PAGE) {
-            s.data_pages.insert(block * 64 + page, data);
+            s.data_pages.insert(block * 64 + page, data.into());
             s.storage_revision += 1;
         } else {
             status = 1;
@@ -3221,7 +3436,6 @@ unsafe extern "C" fn capture_glyph_end_hook(
     }
     let new_frame = !s.font_lines.is_empty() && s.steps > s.last_glyph_step + 20;
     s.last_glyph_step = s.steps;
-    s.last_glyph_frame = s.screen_frames;
     let key = (glyph.context, glyph.oy);
     let new_dx = glyph.x0 - glyph.ox as i32;
     let new_dy = glyph.y0 - glyph.oy as i32;
@@ -3660,6 +3874,7 @@ fn lcd_half_offset(source: u64) -> Option<u64> {
 struct LcdTransfer {
     started: bool,
     upper: Option<(u64, Vec<u8>)>,
+    p67_startup: Option<(u64, Instant)>,
 }
 
 impl LcdTransfer {
@@ -3689,6 +3904,10 @@ impl LcdTransfer {
 }
 
 fn atomic_commit(s: &mut EngineState, mut frame: Vec<u8>) {
+    // Once the LCD owns presentation, release the last sampled boot frame.
+    s.cached_frame = None;
+    s.last_activity = Instant::now();
+    s.paired_idle = false;
     repair_frame(s, &mut frame);
     s.committed_frame = Some(Arc::new(frame));
     s.commits += 1;
@@ -3717,7 +3936,7 @@ fn atomic_note_write(s: &mut EngineState, address: u64, size: u64) {
 
 fn track_fb_writes(uc: &mut Cpu, ud: *mut c_void) {
     uc.hook_add(
-        Hook::Write(fb_write_hook),
+        Hook::ObserveWrite(fb_write_hook),
         ud,
         0x2000_0000,
         0x2000_0000 + FRAME_BYTES as u64 - 1,
@@ -3725,19 +3944,12 @@ fn track_fb_writes(uc: &mut Cpu, ud: *mut c_void) {
 }
 
 /// Fires before each guest write into the SRAM draw buffer.
-unsafe extern "C" fn fb_write_hook(
-    _uc: CpuHandle,
-    _access: i32,
-    address: u64,
-    size: u32,
-    _value: i64,
-    user_data: *mut c_void,
-) {
+unsafe fn fb_write_hook(address: u32, size: usize, user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
     let s = &mut *(user_data as *mut EngineState);
-    atomic_note_write(s, address, size as u64);
+    atomic_note_write(s, u64::from(address), size as u64);
 }
 
 unsafe extern "C" fn pan_display_hook(
@@ -3820,12 +4032,18 @@ unsafe extern "C" fn setup_page_hook(_: CpuHandle, address: u64, _: u32, data: *
     if s.setup_saved.is_some() {
         return;
     }
-    if power::dispatch(s) || s.base == p67::BASE || s.power != PowerState::Running {
+    if power::dispatch(s) || s.power != PowerState::Running {
         return;
     }
     // Serialize these calls with wizard dispatch on the UI thread. Take one
     // independent stay_normal reference before the wizard releases its own;
     // otherwise the visible panel sleeps and treats each MOVE as a wake tap.
+    if s.firmware.profile.board == Board::P67 {
+        if s.screen_frames != 0 && !companion::dispatch_p67(s) && !install::dispatch(s) {
+            dispatch_wizard(s, 0x201136d8, 0xc574834);
+        }
+        return;
+    }
     if s.lcd.started || s.framebuf_base.is_some() {
         if !s.panel_lock {
             s.panel_lock = true;
@@ -3837,7 +4055,11 @@ unsafe extern "C" fn setup_page_hook(_: CpuHandle, address: u64, _: u32, data: *
         }
         let percent = s.battery_percent();
         if s.battery_sent != Some(percent) {
-            let charging = s.read_bytes(0x200b_e26c, 1).as_deref() == Some(&[1]);
+            let charging = if s.battery_custom_percent.is_some() {
+                s.battery_charging && percent < 100
+            } else {
+                s.read_bytes(0x200b_e26c, 1).as_deref() == Some(&[1])
+            };
             if s.write_bytes(BATTERY_MESSAGE, &battery_message(percent, charging)) {
                 s.battery_sent = Some(percent);
                 s.setup_saved = Some(s.read_regs());
@@ -3853,8 +4075,21 @@ unsafe extern "C" fn setup_page_hook(_: CpuHandle, address: u64, _: u32, data: *
             return;
         }
     }
+    dispatch_wizard(s, 0x200ce038, 0xc2d5fa8);
+}
+
+impl EngineState {
+    fn wizard_address(&self) -> u64 {
+        match self.firmware.profile.board {
+            Board::N67 => 0x200cdbb0,
+            Board::P67 => 0x201137b9,
+        }
+    }
+}
+
+fn dispatch_wizard(s: &mut EngineState, views: u64, switch: u64) {
     let Some(page) = s.setup_request else { return };
-    let current = s.read_bytes(0x200cdbb0, 1).and_then(|v| v.first().copied());
+    let current = s.read_bytes(s.wizard_address(), 1).and_then(|v| v.first().copied());
     // The wizard destroys its controls on entering the watchface, but keeps
     // page 6 as the last page. A later re-pair must not block pending finds.
     if current == Some(page) {
@@ -3862,7 +4097,7 @@ unsafe extern "C" fn setup_page_hook(_: CpuHandle, address: u64, _: u32, data: *
         return;
     }
     if !matches!(current, Some(1 | 6))
-        || s.read_bytes(0x200ce038, 8)
+        || s.read_bytes(views, 8)
             .is_none_or(|v| v.chunks_exact(4).any(|w| w == [0; 4]))
     {
         return;
@@ -3876,7 +4111,7 @@ unsafe extern "C" fn setup_page_hook(_: CpuHandle, address: u64, _: u32, data: *
     s.ops
         .reg_write(reg::R1, if page == 6 { SETUP_SUCCESS_FLAG } else { 0 });
     s.ops.reg_write(reg::LR, SETUP_RETURN | 1);
-    s.ops.reg_write(reg::PC, 0xc2d5fa9);
+    s.ops.reg_write(reg::PC, switch | 1);
 }
 
 unsafe extern "C" fn touch_return_hook(
@@ -3993,6 +4228,12 @@ unsafe extern "C" fn rtc_hook(_uc: CpuHandle, _address: u64, _size: u32, user_da
         return;
     }
     let s = &mut *(user_data as *mut EngineState);
+    // P67 also uses realtime deadlines for scheduling. Bridge only libc time()
+    // and the watchface's calendar reads; keep kernel time in its own epoch.
+    if s.firmware.profile.board == Board::P67 && !matches!(s.ops.reg_read(reg::LR),
+        0xc1f1675 | 0xca80877 | 0xca82039 | 0xca8241d | 0xca82eb5) {
+        return;
+    }
     if s.ops.reg_read(reg::R0) != 0 {
         return; // CLOCK_MONOTONIC and other clock IDs belong to the firmware.
     }
@@ -4902,13 +5143,12 @@ unsafe extern "C" fn tick_hook(_uc: CpuHandle, _address: u64, _size: u32, user_d
     if s.active != ActiveState::Idle || s.switches < 4 || s.ops.reg_read(reg::PRIMASK) != 0 {
         return;
     }
-    if std::env::var_os("N67_TEST_FORCE_CLICK").is_some()
+    if s.force_click_pending
         && s.screen_frames >= 76
         && s.touch_queue.is_empty()
         && !s.touch_work_pending
-        && !s.force_click_done
     {
-        s.force_click_done = true;
+        s.force_click_pending = false;
         if let Some(target) = s.lvgl_target {
             s.touch_saved = Some(s.read_regs());
             s.touch_work_pending = true;
@@ -4929,13 +5169,12 @@ unsafe extern "C" fn tick_hook(_uc: CpuHandle, _address: u64, _size: u32, user_d
             return;
         }
     }
-    if std::env::var_os("N67_TEST_FORCE_RELEASE").is_some()
+    if s.force_release_pending
         && s.screen_frames >= 76
         && s.touch_queue.is_empty()
         && !s.touch_work_pending
-        && !s.force_release_done
     {
-        s.force_release_done = true;
+        s.force_release_pending = false;
         s.touch_saved = Some(s.read_regs());
         s.touch_work_pending = true;
         let indev = s.lvgl_indev.unwrap_or(0);
@@ -4948,13 +5187,12 @@ unsafe extern "C" fn tick_hook(_uc: CpuHandle, _address: u64, _size: u32, user_d
         }
         return;
     }
-    if std::env::var_os("N67_TEST_FORCE_INDEV").is_some()
+    if s.force_indev_pending
         && s.screen_frames >= 100
         && s.touch_queue.is_empty()
         && !s.touch_work_pending
-        && !s.force_indev_done
     {
-        s.force_indev_done = true;
+        s.force_indev_pending = false;
         s.touch_saved = Some(s.read_regs());
         s.touch_work_pending = true;
         s.ops.reg_write(reg::R0, 0);
@@ -5003,8 +5241,7 @@ unsafe extern "C" fn tick_hook(_uc: CpuHandle, _address: u64, _size: u32, user_d
         }
         return;
     }
-    s.clocks[0].insert(52, 1);
-    s.clocks[0].insert(36, 0);
+    s.clocks[0].interrupt();
     let mut frame = s.read_regs();
     frame[10] = 0xffff_ffe9;
     let address = frame[0].wrapping_sub(216) as u64;
@@ -5032,19 +5269,7 @@ unsafe extern "C" fn timer_read(
     }
     let context = &*(user_data as *const TimerContext);
     let s = &mut *context.state;
-    let timers = &mut s.clocks[context.index];
-    if matches!(offset, 4 | 36) {
-        let value = timers
-            .get(&offset)
-            .copied()
-            .unwrap_or(0)
-            .wrapping_sub(u64::from(s.timer_step))
-            & 0xffff_ffff;
-        timers.insert(offset, value);
-        value
-    } else {
-        timers.get(&offset).copied().unwrap_or(0)
-    }
+    u64::from(s.clocks[context.index].read(offset as usize, s.timer_step))
 }
 
 unsafe extern "C" fn timer_write(
@@ -5059,11 +5284,7 @@ unsafe extern "C" fn timer_write(
     }
     let context = &*(user_data as *const TimerContext);
     let s = &mut *context.state;
-    let timers = &mut s.clocks[context.index];
-    timers.insert(offset, value);
-    if matches!(offset, 0 | 32) {
-        timers.insert(offset + 4, value);
-    }
+    s.clocks[context.index].write(offset as usize, value as u32);
 }
 
 unsafe extern "C" fn spi_read(
@@ -5238,7 +5459,7 @@ unsafe extern "C" fn nand_write_mmio(
         s.last_transfer = Some(format!("{value:#x}"));
         s.fifo.clear();
         if value & 0xff == 159 {
-            let id = if s.base == p67::BASE { 0x85 } else { 0x82 };
+            let id = s.firmware.profile.nand_id;
             s.fifo.extend_from_slice(&[0xc8, id, 0xc8]);
         } else {
             let count = ((value >> 13) & 31).min(16) as usize;
@@ -5286,34 +5507,49 @@ unsafe extern "C" fn controller_write(
 
 // ---- Image construction helpers -----------------------------------------
 
-fn load_nor(firmware_path: &Path, firmware: &[u8]) -> Result<Box<[u8]>, String> {
-    let mut nor = vec![0xffu8; NOR_SIZE].into_boxed_slice();
+fn load_nor(firmware_path: &Path, firmware: &[u8], board: Board) -> Result<Box<[u8]>, String> {
+    use std::borrow::Cow;
+
     let mut chips = BTreeSet::new();
     chips.insert(firmware_path.to_path_buf());
-    if let Some(parent) = firmware_path.parent().filter(|_| !crate::import::p67_ap(firmware)) {
+    if let Some(parent) = firmware_path.parent().filter(|_| board == Board::N67) {
         collect_vela_chips(parent, &mut chips);
     }
+    let mut placements = Vec::new();
     for path in chips {
         let raw = if path == firmware_path {
-            None
+            Cow::Borrowed(firmware)
         } else {
-            match fs::read(&path) {
-                Ok(raw) => Some(raw),
-                Err(error) => return Err(format!("read chip {}: {}", path.display(), error)),
-            }
+            let bytes = fs::read(&path)
+                .map_err(|error| format!("read chip {}: {}", path.display(), error))?;
+            Cow::Owned(bytes)
         };
-        let raw = raw.as_deref().unwrap_or(firmware);
         if raw.len() < 104 {
             continue;
         }
         let entry = u32::from_le_bytes(raw[100..104].try_into().unwrap()) as i64;
         let offset = entry - 21 - 0xc000000i64;
-        if offset < 0 || offset as usize >= nor.len() {
+        if offset < 0 || offset as usize >= NOR_SIZE {
             continue;
         }
         let start = offset as usize;
-        let count = raw.len().min(nor.len() - start);
-        nor[start..start + count].copy_from_slice(&raw[..count]);
+        let count = raw.len().min(NOR_SIZE - start);
+        placements.push((start..start + count, raw));
+    }
+    // The resident allocation only covers written bytes; the erased tail is
+    // served from shared 0xff pages by map_flash, saving ~20 MB of RAM.
+    let extent = placements
+        .iter()
+        .map(|(range, _)| range.end)
+        .max()
+        .unwrap_or(0);
+    let resident = extent
+        .next_multiple_of(BUS_PAGE)
+        .min(NOR_SIZE)
+        .max(BUS_PAGE);
+    let mut nor = vec![0xffu8; resident].into_boxed_slice();
+    for (range, raw) in placements {
+        nor[range.clone()].copy_from_slice(&raw[..range.len()]);
     }
     Ok(nor)
 }
@@ -5465,6 +5701,22 @@ fn panic_message(payload: Box<dyn Any + Send>) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn display_buffers_must_fit_entirely_in_one_region() {
+        use super::*;
+        for (base, size, offset) in [
+            (0x2000_0000u64, RAM_SIZE, framebuffer_ram_offset as fn(u64) -> Option<usize>),
+            (0x3c00_0000, PSRAM_SIZE, framebuffer_psram_offset),
+        ] {
+            let last = size - FRAME_BYTES;
+            assert_eq!(offset(base - 1), None);
+            assert_eq!(offset(base), Some(0));
+            assert_eq!(offset(base + last as u64), Some(last));
+            assert_eq!(offset(base + last as u64 + 1), None);
+            assert_eq!(offset(u64::MAX), None);
+        }
+    }
+
+    #[test]
     fn file_nand_source_reads_across_pages_and_removes_temp_file() {
         use std::io::Write;
         let collision = super::NAND_CACHE_PAGES * super::PAGE;
@@ -5497,18 +5749,36 @@ mod tests {
     }
 
     #[test]
+    fn timer_channels_reload_wrap_and_preserve_other_offsets() {
+        let mut timer = TimerRegisters::new();
+        timer.write(0, 3);
+        timer.write(32, 128);
+        timer.write(5, 7);
+        timer.write(4095, 42);
+        assert_eq!(timer.read(4, 4), u32::MAX);
+        assert_eq!(timer.read(36, 32), 96);
+        timer.interrupt();
+        assert_eq!(timer.read(36, 1), u32::MAX);
+        assert_eq!(timer.read(52, 32), 1);
+        assert_eq!(timer.read(32, 32), 128);
+        assert_eq!(timer.read(4, 2), u32::MAX - 2);
+        assert_eq!(timer.read(5, 1), 7);
+        assert_eq!(timer.read(4095, 32), 42);
+    }
+
+    #[test]
     fn nand_write_overlay_and_block_erase_preserve_backing() {
         let mut source = NandSource::from_bytes(vec![0x31; PAGE]);
         let mut data_pages = HashMap::new();
         let mut output = [0; 4];
-        data_pages.insert(1, vec![0x72; PAGE]);
-        data_pages.insert(64, vec![0x19; PAGE]);
+        data_pages.insert(1, vec![0x72; PAGE].into());
+        data_pages.insert(64, vec![0x19; PAGE].into());
         read_nand(&mut source, &data_pages, (PAGE - 2) as u64, &mut output).unwrap();
         assert_eq!(output, [0x31, 0x31, 0x72, 0x72]);
         erase_nand_overlays(&mut data_pages, 0);
         read_nand(&mut source, &data_pages, (PAGE - 2) as u64, &mut output).unwrap();
         assert_eq!(output, [0x31, 0x31, 0xff, 0xff]);
-        assert_eq!(data_pages[&64][0], 0x19);
+        assert_eq!(data_pages[&64].data[0], 0x19);
     }
 
     #[test]
@@ -5632,6 +5902,14 @@ mod tests {
         assert_eq!(super::battery_voltage_uv(50), 3_750_000);
         assert_eq!(super::battery_voltage_uv(100), 4_200_000);
         assert_eq!(super::battery_voltage_uv(255), 4_200_000);
+    }
+
+    #[test]
+    fn simulated_charging_advances_once_per_interval_and_stops_at_full() {
+        assert_eq!(super::simulated_charge_percent(40, Duration::from_secs(4)), 40);
+        assert_eq!(super::simulated_charge_percent(40, Duration::from_secs(14)), 42);
+        assert_eq!(super::simulated_charge_percent(99, Duration::from_secs(30)), 100);
+        assert_eq!(super::simulated_charge_percent(100, Duration::from_secs(30)), 100);
     }
 
     #[test]

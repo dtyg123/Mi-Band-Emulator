@@ -1,6 +1,8 @@
-//! N67CN 3.1.175 local companion. The firmware consumes its own activity and
+//! Local companion. The firmware consumes its own activity and
 //! connection topics and creates/dismisses its own find-wear reminder.
 use super::*;
+mod p67_bridge;
+pub(super) use p67_bridge::{configure_p67, dispatch_p67};
 
 const BT_PROPERTY: u64 = 0x2c64_7952;
 const MIWEAR_PROPERTY: u64 = 0x2c64_7a79;
@@ -68,6 +70,10 @@ pub(super) struct Bridge {
     find_until: Option<Instant>,
     find_count: u32,
     vibrations: u32,
+    // Open UI-task publishers keep the most recent samples available to
+    // late subscribers. These guest descriptors die with the board on reset.
+    battery_fd: Option<u32>,
+    activity_fd: Option<u32>,
 }
 
 impl Bridge {
@@ -153,7 +159,7 @@ impl Engine {
     fn guest_links(&self) -> [u8; 2] {
         let s = &self.state;
         let mut states = [0; 2];
-        let address = word(&s.ram, SYSTEM_STATE);
+        let address = word(&s.ram, layout(s).system);
         if address != 0 {
             // update_from_bt_state stores Mi Fitness at +1, Bluetooth at +2.
             let _ = s.ops.mem_read(u64::from(address) + 1, &mut states);
@@ -166,26 +172,48 @@ impl Engine {
     pub fn companion_applied(&self) -> bool {
         let s = &self.state;
         let b = &s.companion;
-        if s.base == p67::BASE || s.setup_saved.is_some() || s.setup_request == Some(6)
+        if s.setup_saved.is_some() || s.setup_request == Some(6)
             || b.link_dirty || b.steps_dirty || b.goal_dirty || b.refresh_widgets || b.notify_goal
             || (b.link == CompanionLink::Unpaired && (b.original_steps.is_some() || b.original_goal.is_some()))
         {
             return false;
         }
-        b.matches_guest(self.guest_links(), word(&s.ram, STEP_COUNT), step_goal(&s.ram), s.ram[FIND_STATE] == 1)
+        let map = layout(s);
+        b.matches_guest(self.guest_links(), word(&s.ram, map.steps), half(&s.ram, map.goal), s.ram[map.find] == 1)
     }
 
     pub(super) fn companion_stats(&self) -> String {
         let s = &self.state;
+        let map = layout(s);
         let states = self.guest_links();
-        let steps = word(&s.ram, STEP_COUNT);
-        let goal = step_goal(&s.ram);
-        let face_steps = word(&s.ram, WATCHFACE_STEPS);
-        let face_goal = u16::from_le_bytes(s.ram[WATCHFACE_GOAL..WATCHFACE_GOAL + 2].try_into().unwrap());
+        let steps = word(&s.ram, map.steps);
+        let goal = half(&s.ram, map.goal);
+        let face_steps = word(&s.ram, map.face_steps);
+        let face_goal = half(&s.ram, map.face_goal);
         format!("Companion {:?} guest miwear={} bt={} steps={steps} goal={goal} watchface={face_steps}/{face_goal} find={} shown={} vibration_requests={} wizard={} paired={} applied={}",
-            s.companion.link, states[0], states[1], s.ram[FIND_STATE], s.companion.find_count,
-            s.companion.vibrations, s.ram[0xcdbb0], s.ram[SETUP_STATUS], self.companion_applied())
+            s.companion.link, states[0], states[1], s.ram[map.find], s.companion.find_count,
+            s.companion.vibrations, s.ram[map.wizard], s.ram[map.paired], self.companion_applied())
     }
+}
+
+// Offsets into the AP's RAM. These are also the source of truth for delivery
+// acknowledgements; the host's requested values alone cannot acknowledge a sync.
+struct Layout {
+    system: usize, steps: usize, goal: usize, face_steps: usize, face_goal: usize,
+    find: usize, wizard: usize, paired: usize,
+}
+fn layout(s: &EngineState) -> &'static Layout {
+    match s.firmware.profile.board {
+        Board::N67 => &Layout {
+            system: SYSTEM_STATE, steps: STEP_COUNT, goal: STEP_GOAL, face_steps: WATCHFACE_STEPS,
+            face_goal: WATCHFACE_GOAL, find: FIND_STATE, wizard: 0xcdbb0, paired: SETUP_STATUS,
+        },
+        Board::P67 => &p67_bridge::MAP,
+    }
+}
+
+fn half(ram: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(ram[offset..offset + 2].try_into().unwrap())
 }
 
 fn connection_event(online: bool) -> [u8; 72] {

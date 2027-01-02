@@ -1,4 +1,4 @@
-use ab_glyph::{Font, FontArc, PxScale};
+use ab_glyph::{Font, FontRef, PxScale};
 use std::collections::BTreeMap;
 
 pub const FRAME_WIDTH: usize = 336;
@@ -38,7 +38,7 @@ pub struct GlyphCapture {
 }
 
 /// Rasterize only the ink box. LVGL already applied the bearings and advance.
-pub fn glyph_mask(font: &FontArc, ch: char, w: usize, h: usize) -> Option<Vec<u8>> {
+pub fn glyph_mask(font: &FontRef<'_>, ch: char, w: usize, h: usize) -> Option<Vec<u8>> {
     let id = font.glyph_id(ch);
     if id.0 == 0 || w == 0 || h == 0 {
         return None;

@@ -25,11 +25,14 @@ enum Kind {
     CompareReg,
     Add,
     Sub,
+    StackAddress,
+    StackAdjust,
     Load,
     Store,
     Literal,
     Conditional,
     Jump,
+    WideJump,
     Zero,
 }
 
@@ -77,12 +80,26 @@ impl Op {
                 (k, rd, rn, ((bits >> 6) & 31) as u8 * size)
             }
             0x9000..=0x9fff => (if bits & 0x800 == 0 { Store } else { Load }, rt, 13, byte),
+            0xa800..=0xafff => (StackAddress, rt, 13, byte),
+            0xb000..=0xb0ff => (StackAdjust, 13, 13, byte),
             0xb100..=0xbbff if bits & 0xf500 == 0xb100 => {
                 (Zero, rd, 0, (((bits >> 3) & 64) | ((bits >> 2) & 62)) as u8)
             }
             0xd000..=0xddff => (Conditional, ((bits >> 8) & 15) as u8, 0, byte),
             0xe000..=0xe7ff => (Jump, 0, 0, 0),
             0..=0xffff => (Narrow, 0, 0, 0),
+            // B.W and BL encode a signed 24-bit displacement in halfwords.
+            // Store it in the three operand bytes, retaining the original word
+            // for live code validation and diagnostics.
+            _ if bits & 0xf800_9000 == 0xf000_9000 => {
+                let sign = (bits >> 26) & 1;
+                let i1 = 1 ^ sign ^ ((bits >> 13) & 1);
+                let i2 = 1 ^ sign ^ ((bits >> 11) & 1);
+                let disp = (sign << 23) | (i1 << 22) | (i2 << 21)
+                    | (((bits >> 16) & 0x3ff) << 11) | (bits & 0x7ff);
+                let [lo, mid, hi, _] = disp.to_le_bytes();
+                (WideJump, lo, mid, hi)
+            }
             _ => {
                 let k = match bits >> 16 {
                     0xe800..=0xe9ff | 0xf800..=0xf9ff => Transfer,
@@ -127,6 +144,15 @@ impl Op {
             }
             Add => cpu.r[d] = cpu.add_carry(cpu.r[s], imm, false, true),
             Sub => cpu.r[d] = cpu.add_carry(cpu.r[s], !imm, true, true),
+            StackAddress => cpu.r[d] = cpu.r[13].wrapping_add(imm << 2),
+            StackAdjust => {
+                let delta = (imm & 0x7f) << 2;
+                cpu.r[13] = if imm & 0x80 == 0 {
+                    cpu.r[13].wrapping_add(delta)
+                } else {
+                    cpu.r[13].wrapping_sub(delta)
+                };
+            }
             Literal => cpu.r[d] = cpu.load((pc.wrapping_add(4) & !3).wrapping_add(imm << 2), 4)?,
             Load | Store => {
                 let (width, offset, mask) = match bits >> 12 {
@@ -151,6 +177,14 @@ impl Op {
                 pc.wrapping_add(4)
                     .wrapping_add(((bits << 5) as i16 >> 4) as u32),
             ),
+            WideJump => {
+                let base = pc.wrapping_add(4);
+                if bits & 0x4000 != 0 {
+                    cpu.r[14] = base | 1;
+                }
+                let disp = i32::from_le_bytes([0, self.dst, self.src, self.arg]) >> 7;
+                cpu.branch(base.wrapping_add_signed(disp));
+            }
             Zero => {
                 if (cpu.r[d] != 0) == (bits & 0x800 != 0) {
                     cpu.branch(pc.wrapping_add(4 + imm));
@@ -165,6 +199,7 @@ impl Op {
 struct Block {
     epoch: u64,
     start: u32,
+    flash_page: u16,
     len: u8,
     ops: [Op; LENGTH],
 }
@@ -173,7 +208,15 @@ impl Block {
     #[cold]
     fn translate(&mut self, cpu: &Cpu, start: u32) {
         self.start = start;
-        self.epoch = cpu.bus.code_epoch(start);
+        // Mappings invalidate the dispatcher. A cached physical page number
+        // remains valid until then, including for aliased NOR windows.
+        // Use live word checks for any page too large for this compact index.
+        self.epoch = if let Some(index) = cpu.bus.flash_page(start).and_then(|p| u16::try_from(p).ok()) {
+            self.flash_page = index;
+            cpu.bus.flash_epoch(usize::from(index)).get()
+        } else {
+            0
+        };
         self.len = 0;
         let mut pc = start;
         let hooks = cpu.flags[start as usize >> 12] & 1 != 0;
@@ -202,23 +245,20 @@ impl Block {
 #[derive(Default)]
 pub(super) struct Dispatcher {
     slots: Box<[Block]>,
-    reused: u64,
-    instructions: u64,
-    translations: u64,
-    changes: u64,
-    singles: u64,
+    populated: bool,
 }
 
 impl Dispatcher {
     pub fn new() -> Self {
         Self {
             slots: vec![Block::default(); SLOTS].into_boxed_slice(),
-            ..Self::default()
+            populated: false,
         }
     }
 
     pub fn invalidate(&mut self) {
-        if self.translations == 0 {
+        // Board setup installs many mappings and hooks before the first slice.
+        if !std::mem::take(&mut self.populated) {
             return;
         }
         for slot in &mut self.slots {
@@ -226,14 +266,9 @@ impl Dispatcher {
         }
     }
 
-    pub fn summary(&self) -> String {
-        format!(
-            "CPU Thumb blocks reused={} translated={} changed={} instructions={} single={}",
-            self.reused, self.translations, self.changes, self.instructions, self.singles
-        )
-    }
-
     pub fn execute(&mut self, cpu: &mut Cpu, count: usize, mut budget: usize) -> Result<(), i32> {
+        self.populated = true;
+        let bus = cpu.bus.clone();
         let mut left = if count == 0 { usize::MAX } else { count };
         let mut sequential = 0;
         while left != 0 && !cpu.bus.stop.get() && cpu.r[15] != 0 {
@@ -249,7 +284,6 @@ impl Dispatcher {
             let index = ((start >> 1) ^ (start >> 14)) as usize & (SLOTS - 1);
             let slot = &mut self.slots[index];
             if cpu.it != 0 || left == 1 {
-                self.singles += 1;
                 left -= 1;
                 sequential += 1;
                 cpu.single(start)?;
@@ -257,12 +291,8 @@ impl Dispatcher {
             }
             if slot.start != start {
                 slot.translate(cpu, start);
-                self.translations += 1;
-            } else if slot.len > 0 {
-                self.reused += 1;
             }
             if slot.len == 0 {
-                self.singles += 1;
                 left -= 1;
                 sequential += 1;
                 cpu.single(start)?;
@@ -271,18 +301,18 @@ impl Dispatcher {
             let limit = (slot.len as usize)
                 .min(left)
                 .min(STRAIGHT_LINE - sequential);
+            // Translation never crosses a page. Resolve the cell once, but
+            // read it after every op so even a store via an alias is visible.
+            let epoch = (slot.epoch != 0).then(|| bus.flash_epoch(slot.flash_page as usize));
             let mut retired = 0;
             for &op in &slot.ops[..limit] {
                 let pc = cpu.r[15];
-                // A NOR write (including an alias or a host write) changes the
-                // physical page epoch. Board-owned mutable RAM needs a live comparison.
-                let valid = if slot.epoch != 0 {
-                    cpu.bus.code_epoch(pc) == slot.epoch
+                let valid = if let Some(epoch) = epoch {
+                    epoch.get() == slot.epoch
                 } else {
-                    cpu.bus.code_word(pc) == Some(op.bits)
+                    bus.code_word(pc) == Some(op.bits)
                 };
                 if !valid {
-                    self.changes += 1;
                     slot.start = 0;
                     break;
                 }
@@ -297,7 +327,6 @@ impl Dispatcher {
                     break;
                 }
             }
-            self.instructions += retired as u64;
             left -= retired;
             sequential += retired;
         }

@@ -56,6 +56,28 @@ fn lowered_thumb_encodings_match_the_instruction_decoder() {
 }
 
 #[test]
+fn cached_wide_branches_match_the_decoder_across_sign_and_link_bits() {
+    let mut slow = machine(&[]);
+    let mut fast = machine(&[]);
+    for pc in [0x1002u32, 0xffff_fffc] {
+        for a in [0xf000, 0xf155, 0xf3ff, 0xf400, 0xf555, 0xf7ff] {
+            for b in 0x8000..=0xffff {
+                let op = Op::decode((a << 16) | b);
+                assert_eq!(matches!(op.kind, Kind::WideJump), b & 0x1000 != 0);
+                if !matches!(op.kind, Kind::WideJump) { continue; }
+                for cpu in [&mut slow, &mut fast] {
+                    cpu.r[14] = 0xdead_beef;
+                    cpu.new_block = false;
+                }
+                slow.wide(pc, a, b).unwrap();
+                op.apply(&mut fast, pc).unwrap();
+                assert_eq!((fast.r, fast.new_block), (slow.r, slow.new_block));
+            }
+        }
+    }
+}
+
+#[test]
 fn budgets_preserve_taken_branches_and_straight_line_boundaries() {
     let mut cpu = machine(&[0x3001; 130]);
     assert_eq!(cpu.run_slice(0x1001, 0, 1), 0);
@@ -119,9 +141,9 @@ fn page_tail_does_not_speculate_a_fault_or_reuse_a_second_mapping() {
 
 #[test]
 fn flash_aliases_share_page_epochs_but_other_pages_stay_valid() {
-    let mut cpu = Cpu::new();
     let mut flash = vec![0; 8192];
-    unsafe { cpu.map_flash(&[0x1000, 0x8000], &mut flash) };
+    let mut cpu = Cpu::new();
+    unsafe { cpu.map_flash(&[0x1000, 0x8000], &mut flash, 0x10000) };
 
     let page0 = cpu.bus.code_epoch(0x1001);
     let page1 = cpu.bus.code_epoch(0x2001);
@@ -134,6 +156,46 @@ fn flash_aliases_share_page_epochs_but_other_pages_stay_valid() {
 
     cpu.mem_write(0x9000, &[0xbb]).unwrap();
     assert_ne!(cpu.bus.code_epoch(0x2001), page1);
+
+    let before = (cpu.bus.code_epoch(0x1000), cpu.bus.code_epoch(0x2000));
+    cpu.store(0x8fff, 2, 0x1234).unwrap();
+    assert_eq!(cpu.bus.code_epoch(0x1000), before.0 + 1);
+    assert_eq!(cpu.bus.code_epoch(0x2000), before.1 + 1);
+}
+
+#[test]
+fn remapping_a_hot_nor_window_revalidates_mutable_code() {
+    let mut flash = vec![0; 8192];
+    let mut cpu = Cpu::new();
+    unsafe { cpu.map_flash(&[0x1000, 0x8000], &mut flash, 0x10000) };
+    put(&cpu, 0x9000, &[0x2201, 0x3201]);
+    assert_eq!(cpu.run(0x2001, 2), 0);
+    assert_eq!(cpu.r[2], 2);
+    cpu.mem_unmap(0x2000, 4096);
+    cpu.mem_map(0x2000, 4096);
+    for n in [3, 6] {
+        put(&cpu, 0x2000, &[0x2200 | n, 0x3201]);
+        assert_eq!(cpu.run(0x2001, 2), 0);
+        assert_eq!(cpu.r[2], u32::from(n) + 1);
+    }
+    assert_eq!(cpu.run(0x9001, 2), 0);
+    assert_eq!(cpu.r[2], 2);
+}
+
+#[test]
+fn nor_store_through_alias_changes_the_next_op_in_the_same_block() {
+    let mut flash = vec![0; 8192];
+    let mut cpu = Cpu::new();
+    unsafe { cpu.map_flash(&[0x1000, 0x8000], &mut flash, 0x10000) };
+    // STRH r0, [r1] patches the following MOVS r2, #1 to MOVS r2, #42.
+    put(&cpu, 0x1000, &[0x8008, 0x2201, 0x3201]);
+    cpu.reg_write(reg::R1, 0x8002);
+    cpu.reg_write(reg::R0, 0x222a);
+    let epoch = cpu.bus.code_epoch(0x1000);
+    assert_eq!(cpu.run(0x1001, 3), 0);
+    assert_eq!(cpu.r[2], 43);
+    assert_eq!(cpu.bus.code_epoch(0x1000), epoch + 1);
+    assert_eq!(cpu.bus.code_epoch(0x2000), 1);
 }
 
 #[test]

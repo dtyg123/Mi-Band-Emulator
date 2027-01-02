@@ -1,7 +1,6 @@
 //! P67CN 3.101.042 (BES1503). Import checks the AP layout before enabling these hooks.
 use super::*;
 
-pub(super) const BASE: u64 = 0x0c0c0000;
 pub(super) const PROGRAM: u64 = 0xc221b74;
 const IRQ_RETURN: u64 = 0xc19b844;
 const RUNNING: u64 = 0x200b24d0;
@@ -159,6 +158,21 @@ fn plane_y(plane: &[u8]) -> Option<u32> {
     (y <= FRAME_HEIGHT as u32).then_some(y)
 }
 
+// Before the first LCD transfer, firmware draws directly into the live plane.
+// Sample twice to avoid presenting a partially drawn logo. Keep the original
+// deadline across changes so continuous animation cannot starve presentation.
+fn startup_ready(pending: &mut Option<(u64, Instant)>, hash: u64, now: Instant) -> bool {
+    let Some((previous, since)) = pending else {
+        *pending = Some((hash, now));
+        return false;
+    };
+    if *previous == hash || now.duration_since(*since) >= Duration::from_millis(48) {
+        return true;
+    }
+    *previous = hash;
+    false
+}
+
 pub(super) fn publish(s: &mut EngineState) -> Option<Vec<u8>> {
     s.publish_calls += 1;
     if s.lcd.started && !s.frame_ready { return None; }
@@ -172,9 +186,20 @@ pub(super) fn publish(s: &mut EngineState) -> Option<Vec<u8>> {
     let start = framebuffer_psram_offset(address)?;
     let frame = &s.psram[start..start + FRAME_BYTES];
     let hash = crc32fast::hash(frame) as u64;
-    if s.last_fb_hash == hash || (s.screen_frames == 0 && frame.iter().all(|&x| x == 0)) { return None; }
+    if s.last_fb_hash == hash { return None; }
+    if s.screen_frames == 0 {
+        if frame.iter().all(|&x| x == 0) {
+            s.lcd.p67_startup = None;
+            return None;
+        }
+        if !s.lcd.started && !startup_ready(&mut s.lcd.p67_startup, hash, s.last_publish) {
+            return None;
+        }
+        s.lcd.p67_startup = None;
+    }
     s.last_fb_hash = hash;
     s.screen_frames += 1;
+    s.installer.observe_ui(frame);
     Some(frame.to_vec())
 }
 
@@ -247,11 +272,9 @@ unsafe extern "C" fn idle(_: CpuHandle, _: u64, _: u32, ud: *mut c_void) {
         return;
     }
     let timer = &mut s.clocks[0];
-    let elapsed = timer.get(&32).copied().unwrap_or(0).max(32);
-    let count = timer.entry(4).or_default();
-    *count = count.wrapping_sub(elapsed) & 0xffff_ffff;
-    timer.insert(52, 1);
-    timer.insert(36, 0);
+    let elapsed = timer.read(32, 0).max(32);
+    timer.read(4, elapsed);
+    timer.interrupt();
     s.active = ActiveState::Scheduled(ptr);
     s.idle_irq();
     s.ops.reg_write(reg::R0, 62);
@@ -287,6 +310,21 @@ fn software_clip_fits_scaled_layers() {
     assert_eq!(clip_area([336, 480, 671, 959], layer), Some(layer));
     assert_eq!(clip_area([0, -1, 336, 480], layer), Some([336, 480, 336, 480]));
     assert_eq!(clip_area([0, 0, 335, 479], layer), None);
+}
+
+#[test]
+fn first_live_plane_waits_for_stable_pixels_with_a_deadline() {
+    let t = Instant::now();
+    let tick = Duration::from_millis(16);
+    let mut partial = None;
+    assert!(!startup_ready(&mut partial, 1, t));
+    assert!(!startup_ready(&mut partial, 2, t + tick));
+    assert!(startup_ready(&mut partial, 2, t + tick * 2));
+    let mut animated = None;
+    for i in 0..3 {
+        assert!(!startup_ready(&mut animated, i.into(), t + tick * i));
+    }
+    assert!(startup_ready(&mut animated, 3, t + tick * 3));
 }
 
 #[test]

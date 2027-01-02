@@ -71,19 +71,20 @@ pub extern "system" fn Java_com_n67sim_emulator_NativeBridge_nativeStart(
 
     let result = (|| -> Result<Session, String> {
         let firmware = root.join("guest").join("data").join("ota").join("app").join("vela_ap.bin");
-        if !firmware.is_file() {
-            return Err(format!("missing firmware {}", firmware.display()));
-        }
-        let system = root.join("guest").join("system");
+        let (image, _) = n67_core::import::prepare(&root, None, false)?;
+        let system = image.system;
         let font = system.join("font").join("MiSans-Medium.ttf");
         if !font.is_file() {
             return Err(format!("missing font {}", font.display()));
         }
-        let nand_image = nand::create_file_source(&system, &root)?;
+        let nand_image = match image.resource {
+            Some(romfs) => romfs,
+            None => nand::create_file_source(&system, &root)?,
+        };
         let mut session = Session {
             engine: Engine::new(EngineConfig {
                 firmware_bin: firmware,
-                imported_ap: None,
+                imported_ap: Some(image.ap),
                 nand_image,
                 font_ttf: font,
                 log_path: None,
@@ -121,6 +122,19 @@ fn handle_session(
             user_error(env, &format!("unknown engine handle {handle}"));
             None
         }
+    }
+}
+
+/// Use the same AP the engine actually booted, including restored systems.
+#[no_mangle]
+pub extern "system" fn Java_com_n67sim_emulator_NativeBridge_nativeFirmwareLabel(
+    mut env: JNIEnv<'_>, _class: JClass<'_>, handle: jlong,
+) -> jni::sys::jstring {
+    let Some(session) = handle_session(&mut env, handle) else { return std::ptr::null_mut() };
+    let label = session.lock().expect("session lock").engine.firmware().to_string();
+    match env.new_string(label) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
     }
 }
 

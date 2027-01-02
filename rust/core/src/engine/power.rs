@@ -51,31 +51,30 @@ impl Engine {
             std::mem::take(&mut old.font_path),
             old.log_path.take(),
             old.emit_enabled,
-            old.base,
-            old.base + 17,
+            old.firmware.clone(),
         );
         next.battery_custom_percent = old.battery_custom_percent;
+        next.battery_charging = old.battery_charging;
+        next.battery_charge_started = old.battery_charge_started;
         next.diagnostic_files = old.diagnostic_files;
         next.custom_time = old.custom_time;
         next.hci_count = old.hci_count;
         next.companion = old.companion.after_reset();
-        next.n67_31175 = old.n67_31175;
-        next.firmware_id = old.firmware_id;
         next.storage_revision = old.storage_revision;
         next.installer = old.installer.after_reset();
         *old = next;
         self.attach()?;
         self.state.booted = true;
-        eprintln!("[power] boot base={:#x}", self.state.base);
+        eprintln!("[power] boot base={:#x}", self.state.firmware.profile.base);
         Ok(())
     }
 }
 
-pub(super) fn configure(uc: &mut Cpu, ud: *mut c_void, base: u64) {
+pub(super) fn configure(uc: &mut Cpu, ud: *mut c_void, board: Board) {
     must_write(uc, SETUP_RETURN, &0x4770u16.to_le_bytes());
     must_write(uc, PANEL_TAG, b"n67sim\0");
     add_code(uc, setup_page_hook, ud, SETUP_RETURN);
-    if base == p67::BASE {
+    if board == Board::P67 {
         // The loader copies lv_timer_handler from NOR 0xc16d260 into PSRAM.
         add_code(uc, setup_page_hook, ud, 0x1c05fe20);
         add_code(uc, system_command, ud, 0xc240398);
@@ -93,11 +92,11 @@ pub(super) fn dispatch(s: &mut EngineState) -> bool {
         return files::dispatch(s);
     }
     let Some(action) = s.power_request.take() else { return false };
-    let pc = match (s.base == p67::BASE, action) {
-        (false, PowerAction::Off) => 0xc44cd48,
-        (false, PowerAction::Restart) => 0xc44cce4,
-        (true, PowerAction::Off) => 0xca6ea9c,
-        (true, PowerAction::Restart) => 0xca6ea38,
+    let pc = match (s.firmware.profile.board, action) {
+        (Board::N67, PowerAction::Off) => 0xc44cd48,
+        (Board::N67, PowerAction::Restart) => 0xc44cce4,
+        (Board::P67, PowerAction::Off) => 0xca6ea9c,
+        (Board::P67, PowerAction::Restart) => 0xca6ea38,
         (_, PowerAction::On) => return false,
     };
     s.setup_saved = Some(s.read_regs());
@@ -111,8 +110,8 @@ pub(super) fn dispatch(s: &mut EngineState) -> bool {
 // Unpaired N67 may sleep until ship-mode shutdown. Wake the UI task in
 // the wizard's unused rounded corner before scheduling a guest call.
 pub(super) fn wake_setup_ui(s: &mut EngineState) {
-    if s.n67_31175 && s.panel_lock && s.companion.link == CompanionLink::Unpaired
-        && matches!(s.ram[0xcdbb0], 0 | 1) && !s.pointer.pressed
+    if s.firmware.full_support() && s.panel_lock && s.companion.link == CompanionLink::Unpaired
+        && matches!(s.ram[s.wizard_address() as usize - 0x20000000], 0 | 1) && !s.pointer.pressed
         && !s.touch_work_pending && s.touch_queue.is_empty()
     {
         for event in [0x02, 0x08] {
