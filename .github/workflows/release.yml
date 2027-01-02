@@ -28,6 +28,7 @@ env:
 jobs:
   check:
     name: 检查 / ${{ matrix.platform }}
+    needs: changes
     strategy: &platforms
       fail-fast: false
       matrix:
