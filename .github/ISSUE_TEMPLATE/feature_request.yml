@@ -1,6 +1,7 @@
 name: 功能建议
 description: 新增功能、改进体验或调整现有行为
 title: "[Feature] "
+labels: [enhancement]
 body:
   - type: textarea
     id: problem

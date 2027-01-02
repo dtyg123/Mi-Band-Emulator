@@ -1,6 +1,7 @@
 name: 问题反馈
 description: 模拟器运行异常、显示错误或功能不符合预期
 title: "[Bug] "
+labels: [bug]
 body:
   - type: markdown
     attributes:
