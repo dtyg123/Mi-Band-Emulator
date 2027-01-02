@@ -141,8 +141,6 @@ env = os.environ | {
 subprocess.run(["n67sim.exe"], env=env)
 ```
 
-`rust/p67-smoke.ps1` 是一份完整的参考脚本，包含隔离工作目录、清除旧环境变量、重定向输出、超时终止和结果检查。
-
 #### 启动与退出
 
 | 变量 | 说明 |
@@ -251,11 +249,10 @@ bash ./rust/build-apk.sh
 
 ### 测试与源码
 
-常规测试自动跳过两项需要真实开机图片和内置表盘的测试。准备好 `guest\` 后可运行完整测试。P67 回归脚本在独立工作目录分别检查 BIN 和 ZIP 的首帧、看门狗、执行进度和退出状态，需要图形桌面及 PowerShell 7.2 或更新版本。
+常规测试自动跳过两项需要真实开机图片和内置表盘的测试。准备好 `guest\` 后可运行完整测试。P67 回归检查依赖受限固件与图形桌面，只在维护者本地运行，不随仓库分发。
 
 ```powershell
 cargo test --locked --release --manifest-path .\rust\Cargo.toml -- --include-ignored
-pwsh -File .\rust\p67-smoke.ps1 -Bin .\p67\vela_ap.bin -Zip .\p67\update.zip
 ```
 
 | 目录 | 内容 |
